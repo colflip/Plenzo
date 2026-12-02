@@ -125,8 +125,8 @@ class ToastManager {
             }
             .toast-action-btn:hover { opacity: 1; }
             /* 关闭按钮：必须显式清掉 UA 默认的按钮外观（灰底 + outset 边框 + 黑字）。
-               全局 .btn / button 兜底块已在 3c2b9d2 移除，动态创建的 toast 当时不在
-               页面上，逃过了那轮扫描，于是这个按钮一直是浏览器默认样式。
+               全局 .btn / button 兜底块早已从 dashboard.css 移除，动态创建的 toast 当时
+               不在页面上，逃过了那轮扫描，于是这个按钮一直是浏览器默认样式。
                现在按站内 .modal-close 的口径做成图标按钮：透明底、继承文字色、
                仅用透明度表达层级。 */
             .toast-close {
