@@ -522,10 +522,12 @@
         },
 
         /**
-         * 把段归并为逻辑行：**逻辑行 = (折叠类型, 时段)**，多学生模式再按学生拆分。
+         * 把段归并为逻辑行：**逻辑行 = 时段**（同学生 + 同时段的**不同类型**合并到
+         * 同一单元格，段间用 ROW_SEGMENT_SEPARATOR 分隔，放不下由渲染层在格内换行，
+         * 保证完整显示），多学生模式再按学生拆分。
          * 同一节课调整前后（计划整段 modified_away ↔ 实际整段 adjusted）通过配对
-         * 并到同一行两列 —— 时段不同也能对上；而**同日两节独立的同类型课**（各自
-         * 时段都有计划/实际）保持一行一节，不再被并进同一单元格（0905 图1 裁定）。
+         * 并到同一行两列 —— 时段不同也能对上；而**同日两节独立的课**（各自时段都有
+         * 计划/实际）保持一行一节，不再被并进同一单元格。
          * @param {Array} planSegments - 计划列的段
          * @param {Array} actualSegments - 实际列的段
          * @param {boolean} isSingleStudent - 是否为单学生模式
@@ -534,8 +536,8 @@
         _assembleRows(planSegments, actualSegments, isSingleStudent) {
             const rows = new Map();
             const keyOf = (seg) => isSingleStudent
-                ? `${seg.typeKey}|${seg.ts}`
-                : `${seg.studentKey}|${seg.typeKey}|${seg.ts}`;
+                ? `${seg.ts}`
+                : `${seg.studentKey}|${seg.ts}`;
             const rowOf = (seg) => {
                 const rowKey = keyOf(seg);
                 if (!rows.has(rowKey)) {
