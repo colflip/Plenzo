@@ -30,6 +30,7 @@ const {
 } = require('../services/availability-service');
 
 const { successResponse } = require('../utils/response');
+const { resolveUserName } = require('../utils/shared-utils');
 const { statusToErrorCode } = require('../utils/http-status');
 const { AppError, asyncHandler } = require('../middleware/error');
 
@@ -137,7 +138,9 @@ const teacherController = {
     async advancedExport(req, res) {
         try {
             const teacherId = req.user.id;
-            const teacherName = req.user.name || req.user.username || '教师';
+            // req.user 只有 id / userType / permissionLevel（auth 中间件注入），
+            // 没有 name/username —— 直接读会永远拿到兜底的「教师」，导出的文件名区分不出人。
+            const teacherName = await resolveUserName(db, 'teacher', teacherId);
             const { startDate, endDate } = req.query;
             const out = await pipeline.runRoleScheduleExport({
                 startDate,
@@ -500,7 +503,9 @@ const teacherController = {
 
             await FeeService.updateScheduleFeesInTx(db.query, { sessionId: id, teacherUid: pair.uid }, {
                 tFee, oFee, studentUid, oldTFee: old_t_fee, oldOFee: old_o_fee,
-                targetStatus, oldStatus: row.fee_status, operatorId: req.user.id, operatorRole: 'teacher'
+                targetStatus, oldStatus: row.fee_status, operatorId: req.user.id, operatorRole: 'teacher',
+                // 把整趟金额分摊给还没填格的学生，避免他们的那一份在清空整趟时消失
+                pair, studentUids: (session.students || []).map(s => s.uid)
             });
             const feeStatus = targetStatus || row.fee_status;
 

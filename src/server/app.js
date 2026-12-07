@@ -207,6 +207,7 @@ const dashboardSections = buildDashboardSections();
 // 静态资源版本化：给 HTML 中本地 /js、/css、/assets 引用注入 ?v=<shortSha>，
 // 并令 HTML 本身 no-cache，确保部署后用户立即拿到新模块。
 const { injectAssetVersion } = require('./utils/asset-version');
+const { beijingMonthWindow } = require('./utils/shared-utils');
 const { getVersionMeta } = require('./services/version-service');
 
 let cachedVersionMeta = null;
@@ -282,7 +283,27 @@ const rewardCalc = require('./services/reward-calc');
 const { verifySession, getTokenFromRequest } = require('./middleware/auth');
 
 app.get('/teacher/dashboard/teaching-display/goodluck', async (req, res, next) => {
-    const { start, end } = req.query;
+    // 日期参数必须校验：缺参数时 SQL 会变成 `class_date BETWEEN NULL AND NULL` → 0 行，
+    // 教师看到「合计 ¥0」（像没有酬劳）而不是错误；格式非法时 PG 报 22P02 → 500。
+    // 缺省用北京本月窗口（与其它统计口径一致），传了则必须是 YYYY-MM-DD。
+    const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+    let start = req.query.start;
+    let end = req.query.end;
+    if (!start && !end) {
+        const w = beijingMonthWindow(new Date());
+        start = w.startDate;
+        end = w.endDate;
+    } else if (!start || !end || !DATE_RE.test(String(start)) || !DATE_RE.test(String(end))) {
+        return next(new AppError({
+            code: 'BAD_REQUEST', statusCode: 400,
+            message: '日期参数格式必须是 YYYY-MM-DD，且需同时提供开始与结束日期'
+        }));
+    } else if (String(start) > String(end)) {
+        return next(new AppError({
+            code: 'BAD_REQUEST', statusCode: 400,
+            message: '开始日期不能晚于结束日期'
+        }));
+    }
     // 契约：未登录 / 非教师 / 数据失败一律明确拒绝，绝不回退空数据（防信息泄露与静默降级）
     let user;
     try {
@@ -397,11 +418,19 @@ async function bootstrapDatabase() {
 // 注意：原先仅在非 Vercel 的 listen 回调中执行，导致 Vercel Serverless 环境下
 // 迁移表（holidays / feedbacks / fee_audit_logs / ai_config 等）从未被创建。
 // 改为在模块加载时触发（测试环境跳过），使所有部署形态都能拿到最新表结构。
+//
+// SKIP_STARTUP_MIGRATIONS=1 时跳过：本地开发机的 .env 常把 DATABASE_URL 指向生产库，
+// 「起个服务看看」就等于对生产库跑 DDL（AGENTS.md 记着这条坑）。
+// 需要迁移时去掉这个开关重启即可 —— 运行时迁移的唯一入口就是这里的 bootstrapDatabase()
+// （scripts/migrate.js 是补旧表列的历史脚本，不含运行时迁移）。
+const skipStartupMigrations = /^(1|true|yes|on)$/i.test(String(process.env.SKIP_STARTUP_MIGRATIONS || ''));
 const dbBootstrapPromise = (process.env.NODE_ENV !== 'test')
-    ? bootstrapDatabase().catch(err => {
-        logger.error('❌ 数据库启动门控异常:', db.describeError(err));
-        return false;
-    })
+    ? (skipStartupMigrations
+        ? (logger.warn('[startup] SKIP_STARTUP_MIGRATIONS 已设置：本次启动不执行数据库迁移'), Promise.resolve(false))
+        : bootstrapDatabase().catch(err => {
+            logger.error('❌ 数据库启动门控异常:', db.describeError(err));
+            return false;
+        }))
     : Promise.resolve(false);
 
 // 启动服务器逻辑：除非在 Vercel Serverless 环境，否则一律启动监听。

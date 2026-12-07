@@ -270,10 +270,10 @@ const exportController = {
             let exportData, sheetName;
 
             if (type === 'teacher_info') {
-                exportData = await scheduleQueries.exportTeacherInfo();
+                exportData = await scheduleQueries.exportTeacherInfo(req.user && req.user.permissionLevel);
                 sheetName = '教师信息';
             } else {
-                exportData = await scheduleQueries.exportStudentInfo();
+                exportData = await scheduleQueries.exportStudentInfo(req.user && req.user.permissionLevel);
                 sheetName = '学生信息';
             }
 

@@ -509,7 +509,9 @@ const adminController = {
                 : null;
             await FeeService.updateScheduleFeesInTx(db.query, { sessionId: id, teacherUid: pair.uid }, {
                 tFee, oFee, studentUid, oldTFee: old_t_fee, oldOFee: old_o_fee,
-                targetStatus, oldStatus: old_status, operatorId: req.user.id, operatorRole: 'admin'
+                targetStatus, oldStatus: old_status, operatorId: req.user.id, operatorRole: 'admin',
+                // 把整趟金额分摊给还没填格的学生，避免他们的那一份在清空整趟时消失
+                pair, studentUids: (session.students || []).map(s => s.uid)
             });
             const feeStatus = targetStatus || old_status;
 
@@ -638,11 +640,14 @@ const adminController = {
             // 两段式：派生列 teacher_ids 拿 GIN 索引粗筛，再展开 JSONB 判活跃 pair。
             // 行为变更（有意）：旧实现只排除 cancelled，被调走的 modified_away 仍算教师占用；
             // 现在统一按生命周期位排除 cancelled + modified_away，46 条已调整原课不再制造假冲突。
-            // 时段重叠改用 OVERLAPS —— 与旧的 `start < $end AND end > $start` 语义完全相同（左闭右开）。
+            // 时段重叠用显式的左闭右开比较：`cs.start_time < $3 AND cs.end_time > $2`。
+            // 不用 PostgreSQL 的 OVERLAPS —— 它是**闭区间**判定，
+            // (09:00,10:00) OVERLAPS (10:00,11:00) 为 TRUE，
+            // 于是首尾相接的两节课会被判成冲突（与 JS 侧 findConflictsBatch 的口径相反）。
             let sql = `SELECT DISTINCT (e->>'teacher_id')::int AS teacher_id
                          FROM course_sessions cs, jsonb_array_elements(cs.teachers) e
                         WHERE cs.class_date = $1
-                          AND (cs.start_time, cs.end_time) OVERLAPS ($2::time, $3::time)
+                          AND cs.start_time < $3::time AND cs.end_time > $2::time
                           AND ${courseSessionService.sqlActivePairJsonb('e')}`;
             const ps = [date, startTime, endTime];
             if (excludeScheduleId) { sql += ` AND cs.id != $4`; ps.push(excludeScheduleId); }

@@ -12,6 +12,7 @@ const SchemaHelper = require('../utils/schema-helper');
 const scheduleService = require('../services/schedule-service');
 const { pipeline, scheduleQueries } = require('../services/export');
 const { successResponse } = require('../utils/response');
+const { resolveUserName } = require('../utils/shared-utils');
 const { statusToErrorCode } = require('../utils/http-status');
 const { AppError, asyncHandler } = require('../middleware/error');
 
@@ -142,7 +143,9 @@ const studentController = {
                 userType: 'student',
                 studentId,
                 exportType: 'student_schedule',
-                studentName: req.user.name || req.user.username,
+                // req.user 没有 name/username（auth 只注入 id/userType/permissionLevel），
+                // 直接读会得到 undefined —— 文件名里没有学生名。解析一次。
+                studentName: await resolveUserName(db, 'student', studentId),
                 queryRawData: () => scheduleQueries.queryStudentSchedule(startDate, endDate, { student_id: studentId })
             });
             res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
@@ -265,15 +268,31 @@ const studentController = {
                 }
             }
             if (cols.size > 0) {
+                // 日期范围必须有：缺了它 SQL 就是 `date BETWEEN NULL AND NULL`，
+                // 匹配不到任何行，却照样回报「清掉了 N 个时段」—— 用户以为清干净了，
+                // 其实什么都没发生。缺日期直接 400。
+                if (!startDate || !endDate) {
+                    throw new AppError({
+                        code: 'BAD_REQUEST',
+                        statusCode: 400,
+                        message: '清除时段需要提供开始日期与结束日期'
+                    });
+                }
                 const sets = [...cols].map(c => `${c} = 0`).join(', ');
-                await db.query(
+                const upd = await db.query(
                     `UPDATE student_daily_availability SET ${sets}, updated_at = CURRENT_TIMESTAMP
                       WHERE student_id = $1 AND date BETWEEN $2 AND $3`,
                     [req.user.id, startDate, endDate]
                 );
+                // 回报**实际更新了多少行**，不是「打算清几列」
+                res.json(successResponse({
+                    clearedSlots: Number(upd && upd.rowCount ? upd.rowCount : 0),
+                    clearedColumns: cols.size
+                }, { requestId: req.requestId }));
+                return;
             }
 
-            res.json(successResponse({ clearedSlots: cols.size }, { requestId: req.requestId }));
+            res.json(successResponse({ clearedSlots: 0, clearedColumns: 0 }, { requestId: req.requestId }));
         } catch (error) {
             logger.error('删除时间安排错误:', error);
             throw error;

@@ -436,8 +436,17 @@ const getClient = async () => {
  */
 const runInTransaction = async function (workFn, options = {}) {
   let clientLocal = null;
+  // 只有「拿不到连接」才允许降级重跑；事务体或 BEGIN/COMMIT 自己抛的错绝不能重跑 ——
+  // 事务体可能已经写了一半，重跑就是重复写入。用一个标记区分错误来源，
+  // 不能只看错误文案里有没有「pg Pool 不可用」（事务体内部的报错可能恰好含这几个字）。
+  let connectFailed = false;
   try {
-    clientLocal = await getClient();
+    try {
+      clientLocal = await getClient();
+    } catch (connectErr) {
+      connectFailed = true;
+      throw connectErr;
+    }
     await clientLocal.query('BEGIN');
     const result = await workFn(clientLocal, false);
     /**
@@ -466,7 +475,8 @@ const runInTransaction = async function (workFn, options = {}) {
     }
     // pool.connect() 失败但 pool.query() 仍可用：仅在调用方显式允许时降级为顺序执行。
     // 直接用 pgPoolQuery 绕过 activeDriver（已切到 Neon HTTP），避免 Neon HTTP 重试延迟。
-    if (options.allowDegraded && err.message && err.message.includes('pg Pool 不可用')) {
+    // 降级只对「连接获取失败」生效（connectFailed），事务体内部的错误不再重跑。
+    if (options.allowDegraded && connectFailed && err.message && err.message.includes('pg Pool 不可用')) {
       const fallbackQuery = pgPoolQuery || ((text, params) => query(text, params));
       logger.warn('[DB] 事务降级：pool.connect() 不可用，以 pool.query() 顺序执行（无事务保护）');
       return await workFn({ query: fallbackQuery }, true);

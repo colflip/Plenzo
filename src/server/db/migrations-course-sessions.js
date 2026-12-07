@@ -180,6 +180,9 @@ CREATE TABLE public.course_sessions (
 
 const INDEXES = [
     `CREATE INDEX IF NOT EXISTS idx_cs_date ON public.course_sessions(class_date)`,
+    // 导出/列表的真实形状：class_date 范围过滤 + start_time 排序（ORDER BY class_date DESC, start_time ASC）。
+    // 历史上两个「导出索引」迁移把索引全建在已归档的 course_arrangement 上，这里是生产表的第一条。
+    `CREATE INDEX IF NOT EXISTS idx_cs_date_start ON public.course_sessions(class_date, start_time)`,
     `CREATE INDEX IF NOT EXISTS idx_cs_teacher_ids ON public.course_sessions USING GIN (teacher_ids)`,
     `CREATE INDEX IF NOT EXISTS idx_cs_student_ids ON public.course_sessions USING GIN (student_ids)`,
     `CREATE INDEX IF NOT EXISTS idx_cs_teachers_gin ON public.course_sessions USING GIN (teachers jsonb_path_ops)`,
@@ -255,7 +258,10 @@ const AUDIT_INDEXES = [
     `CREATE INDEX IF NOT EXISTS idx_sfal_session ON public.session_fee_audit_logs(session_id, teacher_uid)`,
     `CREATE INDEX IF NOT EXISTS idx_sfsl_session ON public.session_fee_status_logs(session_id, teacher_uid)`,
     `CREATE INDEX IF NOT EXISTS idx_scl_session ON public.session_change_logs(session_id, created_at DESC)`,
-    `CREATE INDEX IF NOT EXISTS idx_scl_action ON public.session_change_logs(action, created_at DESC)`
+    `CREATE INDEX IF NOT EXISTS idx_scl_action ON public.session_change_logs(action, created_at DESC)`,
+    // sqlStudentSwapped 的相关子查询按这四列等值过滤；changes->'student_id' 的 JSONB 比较不在索引内，
+    // 但 (session_id, action, pair_kind, pair_uid) 已把候选集缩到单行，JSONB 只用于最终判定。
+    `CREATE INDEX IF NOT EXISTS idx_scl_pair ON public.session_change_logs(session_id, action, pair_kind, pair_uid)`
 ];
 
 const AUDIT_COMMENTS = [
@@ -336,8 +342,10 @@ const VIEW_COMMENT = `COMMENT ON VIEW public.v_session_pairs IS
  *  v4 = 教师 pair 增加逐学生费用 fees 映射 + 视图生效费用/fee_scope + 费用审计带 student_uid
  *  v5 = 视图改为「先试 CREATE OR REPLACE，仅 42P16 才删建」；不 +1 的话这条修复在
  *       已标记 v4 的库（生产就是，实测 schema_migrations 里有 course_sessions@v4）上永不执行。
- *       代价：下一次启动会重跑这一整批 DDL（24 条，约 6-9 秒，期间 jsonb_pair_ids 那条会取锁）。*/
-const SCHEMA_KEY = 'course_sessions@v5';
+ *       代价：下一次启动会重跑这一整批 DDL（24 条，约 6-9 秒，期间 jsonb_pair_ids 那条会取锁）。
+ *  v6 = 补生产表查询索引：idx_cs_date_start（导出/列表的日期范围 + 时间排序）、
+ *       idx_scl_pair（sqlStudentSwapped 相关子查询）。历史导出索引全建在已归档表上。*/
+const SCHEMA_KEY = 'course_sessions@v6';
 
 /**
  * 版本标记是否已写入。schema_migrations 不存在时顺手建出来并返回 false。
