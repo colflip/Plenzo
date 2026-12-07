@@ -1,6 +1,7 @@
 const logger = require('../utils/logger');
 const { getPresetModels } = require('./preset-models');
 const endpointStore = require('./ai-endpoint-store');
+const { assertSafeBaseUrl } = require('../utils/ssrf-guard');
 
 /**
  * 渠道端点注册表（Channel → Endpoint → Model）
@@ -141,9 +142,23 @@ async function resolveCallConfig(channelId, modelId, globalConfig = {}) {
     const strategy = preset.endpointStrategy || 'priority';
 
     const serving = endpoints.filter(ep => (ep.models || []).includes(modelId));
-    const chosen = serving.length
-        ? selectEndpoint(serving, strategy, channelId)
-        : selectEndpoint(endpoints, strategy, channelId);
+    const candidates = serving.length ? serving : endpoints;
+
+    // SSRF 护栏：保存端点时只做了同步的字面量检查（inspectBaseUrl），
+    // 这里在**真正发请求前**补上 DNS 解析版 —— 管理员注册一个解析到内网
+    // 的主机名（evil.test → 127.0.0.1）时，字面量检查看不出来。
+    // 护栏不通过的端点直接跳过，换下一个候选；一个都不通过则回退渠道默认地址。
+    const safeCandidates = [];
+    for (const ep of candidates) {
+        if (!ep || !ep.baseUrl) continue;
+        try {
+            await assertSafeBaseUrl(ep.baseUrl);
+            safeCandidates.push(ep);
+        } catch (err) {
+            logger.warn(`[ai-endpoint-registry] 端点 ${ep.label || ep.baseUrl} 被 SSRF 护栏拦下：${err.message}`);
+        }
+    }
+    const chosen = selectEndpoint(safeCandidates, strategy, channelId);
 
     if (!chosen) {
         // 极端情况：env 有渠道但所有端点都被停用 —— 回退渠道默认地址，不让助手直接死掉

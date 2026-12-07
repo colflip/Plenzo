@@ -14,6 +14,28 @@ const aiConfigService = require('../services/ai-config-service');
 const courseSessionService = require('../services/course-session-service');
 const FeeService = require('../services/fee-service');
 const { resolveAutoFeeStatus } = require('../utils/fee-status');
+const {
+    getDayOfWeek, addHours, computeDateContext, parseClock, resolveDateTime,
+    todayStr, mondayOfThisWeek, fridayOfThisWeek, sundayOfThisWeek
+} = require('./ai-tools/datetime');
+const {
+    strengthFromKnownModel, strengthFromModelId, resolveModelCapabilities,
+    queryResult, describeScope, safeHostOf, getToolProgressMessage
+} = require('./ai-tools/model-and-result');
+const {
+    executeQueryTool,
+    collapsePairsToSessions,
+    toMergedDisplayRow,
+    isRecordCourseType,
+    formatTeacherDisplay
+} = require('./ai-tools/query-tools');
+
+// 由 query-tools 模块承接的纯读工具（其余走控制器里的写入分支）
+const QUERY_TOOL_NAMES = new Set([
+    'query_overview', 'query_schedules', 'query_teachers', 'query_my_students',
+    'query_students', 'query_schedule_stats', 'query_my_overview',
+    'query_my_schedules', 'query_my_statistics', 'resolve_datetime'
+]);
 const fs = require('fs');
 const path = require('path');
 
@@ -91,87 +113,19 @@ function loadCourseTypeMapping() {
 /**
  * 翻译课程类型（从数据库）
  */
-async function translateCourseType(type) {
-    const mapping = await loadCourseTypeMapping();
-    return mapping[type] || type;
-}
 
 /**
  * 「记录」类课程（评审记录 / 咨询记录 及其线上变体）。
  * 判定同时看 slug 与中文名：库里有 slug 记作 review_record，也有记作中文名的历史行。
  */
-function isRecordCourseType(type) {
-    const name = String((type && type.name) || '');
-    const desc = String((type && type.description) || '');
-    return /(^|_)record(_|$)/.test(name) || desc.includes('记录');
-}
 
 /** 同一场课的教师合并成一段显示：普通教师在前，记录教师在后并标「（记录）」 */
-function formatTeacherDisplay(teachers) {
-    const regular = teachers.filter(t => !t.is_record).map(t => t.teacher_name);
-    const record = teachers.filter(t => t.is_record).map(t => `${t.teacher_name}（记录）`);
-    return [...regular, ...record].join('、');
-}
 
 /**
  * v_session_pairs 的交叉积（教师 pair × 学生 pair）折回「一场课一条」。
  * 一场课是一个整体：日期/时间/地点在头部，教师与学生各是带 uid 的名册，
  * 列表与预览都按这一条呈现，不再按教师或学生拆成多行。
  */
-function collapsePairsToSessions(rows) {
-    const byId = new Map();
-    for (const r of rows || []) {
-        const id = Number(r.session_id != null ? r.session_id : r.id);
-        let session = byId.get(id);
-        if (!session) {
-            session = {
-                id,
-                class_date: r.class_date,
-                start_time: r.start_time,
-                end_time: r.end_time,
-                location: r.location,
-                notes: r.notes,
-                created_by: r.created_by,
-                transport_fee: r.transport_fee,
-                other_fee: r.other_fee,
-                teachers: [],
-                students: []
-            };
-            byId.set(id, session);
-        }
-        const tUid = String(r.teacher_uid);
-        if (!session.teachers.some(t => t.uid === tUid)) {
-            session.teachers.push({
-                uid: tUid,
-                teacher_id: r.teacher_id,
-                teacher_name: r.teacher_name,
-                course_type: r.course_type,
-                course_type_cn: r.course_type_cn,
-                course_type_id: r.course_type_id,
-                status: r.status,
-                status_code: r.status_code,
-                is_record: isRecordCourseType({ name: r.course_type, description: r.course_type_cn })
-            });
-        }
-        const sUid = String(r.student_uid);
-        if (!session.students.some(s => s.uid === sUid)) {
-            session.students.push({
-                uid: sUid,
-                student_id: r.student_id,
-                student_name: r.student_name,
-                family_participants: r.family_participants
-            });
-        }
-    }
-    return [...byId.values()].map(session => ({
-        ...session,
-        teacher_uids: session.teachers.map(t => t.uid),
-        teacher_display: formatTeacherDisplay(session.teachers),
-        student_display: session.students.map(s => s.student_name).join('、'),
-        course_type_cn: [...new Set(session.teachers.map(t => t.course_type_cn))].join('、'),
-        active_teachers: session.teachers.filter(t => courseSessionService.isActive(t.status_code))
-    }));
-}
 
 /**
  * 教师名册的生效值（预览与确认共用同一套口径）。
@@ -380,40 +334,12 @@ function markRowConflicts(rows, conflicts, nameOf, selfConflicts = [], keyOf = n
  * 预览/列表用的一行：一场课一条记录，教师与学生按整场名册合并显示。
  * 保留 teacher_name / student_name / course_type_cn 这些旧键名，前端表格因此不必改读取方式。
  */
-function toMergedDisplayRow(session, teachers, students) {
-    const active = teachers.filter(t => courseSessionService.isActive(t.status_code));
-    const chosen = active.length ? active : teachers;
-    const lifecycles = [...new Set(chosen.map(t => splitStatus(t.status_code || 'normal.pending').lifecycle))];
-    // 一场课的状态就是这一场：各位教师状态一致就照实写，不一致时不替用户挑一位（那会显示成
-    // 「已确认」而实际还有人待确认），如实标成多种状态。
-    const status = lifecycles.length === 1 ? lifecycles[0] : (lifecycles.length > 1 ? 'mixed' : null);
-    return {
-        ...session,
-        session_id: session.id,
-        day_of_week: getDayOfWeek(session.class_date),
-        teachers, students,
-        teacher_ids: teachers.map(t => t.teacher_id),
-        student_ids: students.map(s => s.student_id),
-        teacher_name: formatTeacherDisplay(teachers),
-        student_name: students.map(s => s.student_name).join('、'),
-        course_type_cn: [...new Set(teachers.map(t => t.course_type_cn))].join('、'),
-        status,
-        status_cn: status ? (status === 'mixed' ? '多种状态' : translateStatus(status)) : ''
-    };
-}
 
 /**
  * 获取日期对应的星期几（中文）
  * @param {string} dateStr - YYYY-MM-DD
  * @returns {string} 周一~周日
  */
-function getDayOfWeek(dateStr) {
-    const days = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-    // 用 UTC 分量做纯日历运算，避免进程时区（Vercel/Render 默认 UTC）把
-    // "上海零点(+08:00)" 算回前一天而使星期整体 -1。
-    const [y, m, d] = String(dateStr).split('-').map(Number);
-    return days[new Date(Date.UTC(y, m - 1, d)).getUTCDay()];
-}
 
 /**
  * 时间计算辅助函数：给时间字符串加 N 小时
@@ -421,77 +347,16 @@ function getDayOfWeek(dateStr) {
  * @param {number} hours - 小时数
  * @returns {string} HH:MM:SS
  */
-function addHours(timeStr, hours) {
-    const [h, m, s] = timeStr.split(':').map(Number);
-    const totalMinutes = h * 60 + m + hours * 60;
-    const newH = Math.floor(totalMinutes / 60);
-    const newM = totalMinutes % 60;
-    return `${String(newH).padStart(2, '0')}:${String(newM).padStart(2, '0')}:${String(s || 0).padStart(2, '0')}`;
-}
 
 /**
  * 计算东八区的完整日期上下文（今天、本周/下周每天的具体日期映射）。
  * 抽为模块级函数，供 query 主流程与 resolve_datetime 工具共用，避免逻辑重复与漂移。
  * @returns {Object} { todayStr, currentWeekDay, currentDateTime, thisWeek, nextWeek, thisWeekDateMap, nextWeekDateMap }
  */
-function computeDateContext() {
-    const now = new Date();
-    // 先取上海时区的“今天”字符串（正确的 YYYY-MM-DD），再基于它做纯日历运算。
-    // 关键：不要 new Date(now.toLocaleString(...)) —— 那会把上海钟点数按进程本地时区
-    // 二次解析，在 UTC 进程 + 上海晚上(>=16点)时整周日期会 +1 天。
-    const todayStr = now.toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
-    const currentDateTime = now.toLocaleString('zh-CN', {
-        timeZone: 'Asia/Shanghai',
-        year: 'numeric', month: '2-digit', day: '2-digit',
-        hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
-    });
-
-    const weekDays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-    const cnDays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
-
-    // 用 UTC 锚定当天，纯日历加减不受进程时区影响
-    const [y, m, d] = todayStr.split('-').map(Number);
-    const base = new Date(Date.UTC(y, m - 1, d));
-    const dayOfWeek = base.getUTCDay(); // 0=周日, 1=周一
-    const currentWeekDay = weekDays[dayOfWeek];
-
-    const mondayOffset = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
-    const thisMonday = new Date(base);
-    thisMonday.setUTCDate(base.getUTCDate() + mondayOffset);
-    const nextMonday = new Date(thisMonday);
-    nextMonday.setUTCDate(thisMonday.getUTCDate() + 7);
-
-    const buildWeek = (monday) => {
-        const map = {};
-        for (let i = 0; i < 7; i++) {
-            const dd = new Date(monday);
-            dd.setUTCDate(monday.getUTCDate() + i);
-            map[cnDays[i]] = dd.toISOString().slice(0, 10);
-        }
-        return map;
-    };
-
-    const thisWeek = buildWeek(thisMonday);
-    const nextWeek = buildWeek(nextMonday);
-    const fmt = (m) => Object.entries(m).map(([k, v]) => `${k}=${v}`).join(' | ');
-
-    return {
-        todayStr, currentWeekDay, currentDateTime,
-        thisWeek, nextWeek,
-        thisWeekDateMap: fmt(thisWeek),
-        nextWeekDateMap: fmt(nextWeek)
-    };
-}
 
 /**
  * 默认时段（可覆盖）：晚上/下午/上午 → 起止时间
  */
-const DEFAULT_PERIODS = {
-    上午: { startTime: '09:00:00', endTime: '12:00:00' },
-    下午: { startTime: '14:00:00', endTime: '17:00:00' },
-    晚上: { startTime: '19:00:00', endTime: '21:30:00' }
-};
-
 /**
  * 把「几点」的中文/数字解析为 HH:MM:SS。支持 "19" / "19:30" / "7点" / "一点" / "一" / "14:00:00"。
  * @param {string|number} raw - 时间表述
@@ -499,37 +364,6 @@ const DEFAULT_PERIODS = {
  *                            下午/晚上的 1~11 点补 +12（如"下午一点"→13:00），上午保持原样。
  * @returns {string|null}
  */
-function parseClock(raw, period) {
-    if (raw === null || raw === undefined) return null;
-    let s = String(raw).trim();
-    if (!s) return null;
-
-    // 根据时段把 12 小时制的小时数归一到 24 小时制
-    const applyPeriod = (h) => {
-        if ((period === '下午' || period === '晚上') && h >= 1 && h <= 11) return h + 12;
-        return h;
-    };
-
-    // 已是 HH:MM 或 HH:MM:SS（视为 24 小时制，不再归一）
-    let m = s.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
-    if (m) {
-        const h = Math.min(23, parseInt(m[1], 10));
-        return `${String(h).padStart(2, '0')}:${m[2]}:${m[3] || '00'}`;
-    }
-
-    const cnNum = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10, 十一: 11, 十二: 12 };
-    // 中文数字 / 数字 + 可选「点」+ 可选「半」——「点」不再强制（支持区间里的裸数字"一""三"）
-    m = s.match(/^([一二两三四五六七八九十]+|\d{1,2})\s*点?(半)?$/);
-    if (m) {
-        let h = /^\d+$/.test(m[1]) ? parseInt(m[1], 10) : cnNum[m[1]];
-        if (h === undefined) return null;
-        h = applyPeriod(h);
-        h = Math.min(23, h);
-        const min = m[2] ? '30' : '00';
-        return `${String(h).padStart(2, '0')}:${min}:00`;
-    }
-    return null;
-}
 
 /**
  * 【确定性时间解析】把自然语言排课时间描述解析为精确的 date / startTime / endTime。
@@ -538,70 +372,6 @@ function parseClock(raw, period) {
  * @param {string} text - 如 "下周四晚上"、"周六下午一点到三点"、"周一晚上19-22"
  * @returns {Object} { date, startTime, endTime, dayOfWeek, matched, warnings }
  */
-function resolveDateTime(text) {
-    const ctx = computeDateContext();
-    const warnings = [];
-    const src = String(text || '').trim();
-
-    // 1) 解析星期 + 本周/下周
-    const dayMap = { 一: '周一', 二: '周二', 三: '周三', 四: '周四', 五: '周五', 六: '周六', 日: '周日', 天: '周日' };
-    let targetWeek = ctx.thisWeek;
-    let weekLabel = '本周';
-    if (/下\s*周|下\s*个?\s*星期|下\s*礼拜/.test(src)) { targetWeek = ctx.nextWeek; weekLabel = '下周'; }
-    else if (/本\s*周|这\s*周|这\s*个?\s*星期|本\s*礼拜/.test(src)) { targetWeek = ctx.thisWeek; weekLabel = '本周'; }
-
-    let date = null;
-    let dayCn = null;
-    const dm = src.match(/(周|星期|礼拜)\s*([一二三四五六日天])/);
-    if (dm) {
-        dayCn = dayMap[dm[2]];
-        date = targetWeek[dayCn] || null;
-    } else if (/今天|今日/.test(src)) {
-        date = ctx.todayStr; dayCn = ctx.currentWeekDay;
-    } else if (/明天|明日/.test(src)) {
-        // 今天 + 1
-        const d = new Date(ctx.todayStr + 'T00:00:00+08:00');
-        d.setDate(d.getDate() + 1);
-        date = d.toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
-        dayCn = getDayOfWeek(date);
-    }
-    if (!date) warnings.push('未能识别具体日期，请提供"周几"或"本周/下周"');
-
-    // 2) 解析时段 + 具体时间
-    let period = null;
-    if (/晚上|晚间|夜里/.test(src)) period = '晚上';
-    else if (/下午|午后/.test(src)) period = '下午';
-    else if (/上午|早上|早晨/.test(src)) period = '上午';
-
-    let startTime = null, endTime = null;
-    // 显式区间："19-22" / "15-18点" / "一点到三点" / "一点-三点" / "14:30-15:30"
-    // 传入 period 做 12→24 小时归一（"下午一点到三点"→13:00-15:00），24 小时制表述不受影响。
-    // 分隔符前允许可选「点」，覆盖"一点-三点"/"一点到三点"等混合写法。
-    const rangeMatch = src.match(/([0-9一二两三四五六七八九十]{1,3}(?::\d{2})?)\s*点?\s*(?:[-~]|到|至)\s*([0-9一二两三四五六七八九十]{1,3}(?::\d{2})?)\s*点?/);
-    if (rangeMatch) {
-        startTime = parseClock(rangeMatch[1], period);
-        endTime = parseClock(rangeMatch[2], period);
-    }
-    if ((!startTime || !endTime) && period) {
-        const p = DEFAULT_PERIODS[period];
-        startTime = startTime || p.startTime;
-        endTime = endTime || p.endTime;
-    }
-    if (!startTime || !endTime) {
-        warnings.push('未能识别具体时间，请提供时段（上午/下午/晚上）或起止时间');
-    }
-
-    return {
-        date,
-        dayOfWeek: dayCn,
-        weekLabel,
-        period,
-        startTime,
-        endTime,
-        matched: !!(date && startTime && endTime),
-        warnings
-    };
-}
 
 /* ============================================================
  * 数据查询工具集（全新设计）
@@ -791,20 +561,6 @@ const DATA_TOOLS = {
         {
             type: 'function',
             function: {
-                name: 'confirm_schedule_creation',
-                description: '确认并批量创建排课。用户确认预览方案后调用此工具。',
-                parameters: {
-                    type: 'object',
-                    properties: {
-                        previewId: { type: 'string', description: '预览方案ID' }
-                    },
-                    required: ['previewId']
-                }
-            }
-        },
-        {
-            type: 'function',
-            function: {
                 name: 'preview_schedule_update',
                 description: '【第1步】预览排课修改。一场课是一条记录，里面可以有 1..N 位教师与 1..N 位学生：' +
                     '整场改时间/地点用头部字段；改参与者用 teachers / students 名册（整场替换）；' +
@@ -896,20 +652,6 @@ const DATA_TOOLS = {
                 }
             }
         },
-        {
-            type: 'function',
-            function: {
-                name: 'confirm_operation',
-                description: '【第2步】确认执行操作：用户确认后，执行预览的修改或删除操作。',
-                parameters: {
-                    type: 'object',
-                    properties: {
-                        operationId: { type: 'string', description: '预览操作返回的操作ID' }
-                    },
-                    required: ['operationId']
-                }
-            }
-        }
     ],
     teacher: [
         {
@@ -1004,45 +746,44 @@ const DATA_TOOLS = {
  *
  * note 用于把「结果为空」这件事说清楚，避免模型把空数组当成「不存在」。
  */
-function queryResult(type, title, data, scope, extra = {}) {
-    const isEmpty = Array.isArray(data) ? data.length === 0
-        : (data && typeof data === 'object' && Object.keys(data).length === 0);
-    return {
-        type,
-        title,
-        data,
-        scope: scope || {},
-        note: extra.note || (isEmpty ? '该查询条件下没有记录' : ''),
-        ...extra
-    };
-}
 
 /**
  * 把 scope 对象渲染成一句人能读的话，供 note / prompt 使用。
  */
-function describeScope(scope) {
-    if (!scope || typeof scope !== 'object') return '';
-    const parts = [];
-    if (scope.teacherName) parts.push(`教师「${scope.teacherName}」`);
-    else if (scope.teacherId != null) parts.push(`教师ID ${scope.teacherId}`);
-    if (scope.studentName) parts.push(`学生「${scope.studentName}」`);
-    else if (scope.studentId != null) parts.push(`学生ID ${scope.studentId}`);
-    if (scope.startDate || scope.endDate) {
-        parts.push(`日期区间 ${scope.startDate || '不限'} ~ ${scope.endDate || '不限'}`);
-    }
-    if (scope.status != null && scope.status !== '') parts.push(`状态 ${scope.status}`);
-    if (scope.dimension) parts.push(`统计维度 ${scope.dimension}`);
-    if (scope.keyword) parts.push(`关键字「${scope.keyword}」`);
-    if (scope.relation) parts.push(scope.relation);
-    return parts.join('、');
-}
 
 /**
  * 工具执行逻辑（全新实现）
  */
-async function executeDataTool(toolName, args, req) {
-    const userType = req.user.userType;
+/**
+ * 历史对话的角色白名单。
+ *
+ * 请求体里的 history 只做了长度检查就原样 push 进 messages —— 客户端可以发
+ * `{role:'system', content:'…'}` 把系统提示顶掉，模型进入提示注入状态。
+ * 这里只放行 user / assistant，且 content 必须是字符串（多模态数组丢弃）。
+ *
+ * 另：首条必须是 user —— 有些供应商对「assistant 先开口」的序列直接报错。
+ *
+ * @param {Array} history - 客户端传来的历史
+ * @returns {Array} 过滤后的消息数组
+ */
+function sanitizeHistory(history) {
+    if (!Array.isArray(history)) return [];
+    const out = [];
+    for (const item of history) {
+        if (!item || typeof item !== 'object') continue;
+        const role = item.role;
+        if (role !== 'user' && role !== 'assistant') continue;
+        if (typeof item.content !== 'string') continue;
+        if (!item.content.trim()) continue;
+        out.push({ role, content: item.content });
+    }
+    // 丢掉开头的 assistant 轮次（供应商对「assistant 先开口」会报错）
+    while (out.length && out[0].role === 'assistant') out.shift();
+    return out;
+}
 
+async function executeDataTool(toolName, args, req, opts = {}) {
+    const userType = req.user.userType;
 
     const userId = req.user.id;
 
@@ -1050,509 +791,29 @@ async function executeDataTool(toolName, args, req) {
     // 冲突检测/找空闲时段类工具除外（功能上必须看到该师生全部占用，与已批准例外一致）。
     const selfScoped = requiresOwnDataScope(req.user);
 
+    // 确认类工具只能由**用户的显式动作**触发（前端 action.type='confirm_*'），
+    // 不能由 LLM 在工具循环里自己调用 ——
+    // 否则模型可以「先预览、下一轮自己确认」，用户根本没点确认按钮，排课却被建/被删。
+    // 工具清单里已经没有 confirm_*（见 DATA_TOOLS），这一层是纵深防御：
+    // 即使有人手工把确认工具塞进清单，只要是从模型循环进来的就不会生效。
+    // opts.fromModel 为 true 表示「这次调用来自 LLM 工具循环」——
+    // 用户显式点确认按钮走的是另一条路径（action.type='confirm_*'），不受此限制。
+    if (opts.fromModel && typeof toolName === 'string' && toolName.startsWith('confirm_')) {
+        throw new AppError({
+            code: 'FORBIDDEN',
+            statusCode: 403,
+            message: '确认操作必须由用户显式点击确认，不能由模型代劳'
+        });
+    }
+
+    // 查询类工具已独立成模块（./ai-tools/query-tools.js）：只读、不改数据，
+    // 与写入路径分开后，「改查询口径」与「改写入逻辑」互不牵连。
+    if (QUERY_TOOL_NAMES.has(toolName)) {
+        const result = await executeQueryTool(toolName, args, { userType, userId, selfScoped });
+        if (result) return result;
+    }
+
     switch (toolName) {
-        case 'query_overview': {
-            if (userType !== 'admin') throw new AppError({ code: 'FORBIDDEN', message: '权限不足' });
-
-            const scopeSql = selfScoped ? ' AND (created_by=$1 OR created_by IS NULL)' : '';
-            const scopeParams = selfScoped ? [userId] : [];
-            // 4 个计数压进同一条语句的 subselect：并发也要占 4 条连接，合成一条只花一次往返
-            //（bounded 靠 course_sessions 行数限制；month/pending 用 v_session_pairs 展开后
-            //   的状态字段，行数上限 = 教师×学生交叉积，库存量安全）
-            const r = await db.query(`
-                SELECT
-                    (SELECT COUNT(*) FROM teachers WHERE status=1) AS teacher_count,
-                    (SELECT COUNT(*) FROM students WHERE status=1) AS student_count,
-                    (SELECT COUNT(*) FROM v_session_pairs
-                      WHERE EXTRACT(YEAR FROM class_date)=EXTRACT(YEAR FROM CURRENT_DATE)
-                        AND EXTRACT(MONTH FROM class_date)=EXTRACT(MONTH FROM CURRENT_DATE)${scopeSql}) AS month_schedules,
-                    (SELECT COUNT(*) FROM v_session_pairs WHERE status='pending'${scopeSql}) AS pending_schedules
-            `, scopeParams);
-            const row = (r.rows || [])[0] || {};
-
-            return queryResult('data_table', '系统总览', {
-                teacherCount: parseInt(row.teacher_count || 0),
-                studentCount: parseInt(row.student_count || 0),
-                monthSchedules: parseInt(row.month_schedules || 0),
-                pendingSchedules: parseInt(row.pending_schedules || 0)
-            }, { relation: selfScoped ? '自己创建 + 无主存量的排课' : '全部排课' });
-        }
-
-        case 'query_schedules': {
-            if (userType !== 'admin') throw new AppError({ code: 'FORBIDDEN', message: '权限不足' });
-
-            // 一场课一条记录：把 v_session_pairs 的交叉积折回场次，
-            // 教师与学生各是带 uid 的名册 —— 改/删要用 uid 指名本场里的哪一位。
-            const fromClause = 'FROM v_session_pairs ca ' +
-                       'JOIN teachers t ON ca.teacher_id=t.id ' +
-                       'JOIN students s ON ca.student_id=s.id ' +
-                       'JOIN schedule_types st ON ca.type_id=st.id';
-            let whereClause = ' WHERE 1=1';
-            const params = [];
-            let paramCount = 1;
-
-            if (args.teacherId) {
-                whereClause += ` AND ca.teacher_id=$${paramCount++}`;
-                params.push(args.teacherId);
-            }
-            if (args.studentId) {
-                whereClause += ` AND ca.student_id=$${paramCount++}`;
-                params.push(args.studentId);
-            }
-            if (args.startDate) {
-                whereClause += ` AND ca.class_date>=$${paramCount++}`;
-                params.push(args.startDate);
-            }
-            if (args.endDate) {
-                whereClause += ` AND ca.class_date<=$${paramCount++}`;
-                params.push(args.endDate);
-            }
-            if (args.status) {
-                whereClause += ` AND ca.status=$${paramCount++}`;
-                params.push(args.status);
-            }
-            // 权限落地：L3 仅见自己创建 + 无主存量
-            if (selfScoped) {
-                whereClause += ` AND (ca.created_by=$${paramCount++} OR ca.created_by IS NULL)`;
-                params.push(userId);
-            }
-
-            // 先按「场」分页取最多 50 个 session_id，再回取这些场的全部 pair。
-            // 以前 LIMIT 直接挂在这条交叉积查询上：一场 4 位教师 × 1 位学生就占 4 行，
-            // 50 行折完只剩约 12 场，模型据此判断「这门课不存在」—— 静默少返回。
-            // 取 51 条：第 51 条只用来判定 hasMore，不为省一次 COUNT 查询多发一次远程往返。
-            const pageRows = await db.query(
-                `SELECT ca.session_id ${fromClause}${whereClause} ` +
-                `GROUP BY ca.session_id ` +
-                `ORDER BY max(ca.class_date) DESC, max(ca.start_time) DESC LIMIT 51`,
-                params
-            );
-            const pageSessionIds = pageRows.rows.map(r => r.session_id);
-            // 命中 51 条说明还有更多；真返回给模型的只有前 50 场
-            const hasMore = pageSessionIds.length > 50;
-            if (hasMore) pageSessionIds.length = 50;
-            const scope = {
-                teacherId: args.teacherId,
-                studentId: args.studentId,
-                startDate: args.startDate,
-                endDate: args.endDate,
-                status: args.status,
-                relation: selfScoped ? '自己创建 + 无主存量的排课' : '全部排课'
-            };
-            if (!pageSessionIds.length) {
-                return queryResult('schedule_list', '排课列表', [], scope, {
-                    note: `没有找到排课记录（查询条件：${describeScope(scope) || '无筛选'}）`
-                });
-            }
-
-            let query = 'SELECT ca.session_id, ca.class_date, ca.start_time, ca.end_time, ' +
-                       'ca.location, ca.status, ca.status_code, ca.teacher_uid, ca.student_uid, ' +
-                       'ca.teacher_id, ca.student_id, ca.type_id AS course_type_id, ' +
-                       'ca.transport_fee, ca.other_fee, ca.fee_status, ca.family_participants, ' +
-                       't.name as teacher_name, s.name as student_name, ' +
-                       'st.name as course_type, st.description as course_type_cn ' +
-                       `${fromClause}${whereClause}` +
-                       ` AND ca.session_id = ANY($${paramCount++}::int[])` +
-                       ' ORDER BY ca.class_date DESC, ca.start_time DESC';
-
-            // 不把 id 清单 push 回 params：分页那条查询已经把同一个数组交出去了，
-            // 事后追加会让这条查询多带一个参数（也让断言看到脏的调用记录）
-            const result = await db.query(query, [...params, pageSessionIds]);
-            const sessions = collapsePairsToSessions(result.rows);
-
-            // 一场课一行：教师/学生名册原样带出（含 uid），状态取本场在职 pair
-            return queryResult('schedule_list', '排课列表', sessions.map(session => {
-                    const row = toMergedDisplayRow(session, session.teachers, session.students);
-                    return {
-                        id: row.id,
-                        session_id: row.id,
-                        class_date: row.class_date,
-                        day_of_week: row.day_of_week,
-                        start_time: row.start_time,
-                        end_time: row.end_time,
-                        location: row.location,
-                        teacher_name: row.teacher_name,
-                        student_name: row.student_name,
-                        course_type_cn: row.course_type_cn,
-                        status: row.status,
-                        status_cn: row.status_cn,
-                        teacher_uids: session.teachers.map(t => t.uid),
-                        student_uids: session.students.map(s => s.uid),
-                        teachers: session.teachers.map(t => ({
-                            uid: t.uid, teacher_id: t.teacher_id, teacher_name: t.teacher_name,
-                            course_type: t.course_type, course_type_cn: t.course_type_cn, status: t.status
-                        })),
-                        students: session.students.map(s => ({
-                            uid: s.uid, student_id: s.student_id, student_name: s.student_name,
-                            family_participants: s.family_participants
-                        }))
-                    };
-                }), scope, {
-                // 截断必须对模型可见：hasMore=true 时它知道还有更多，
-                // 回复里要带上「仅显示最近 50 场」（QUERY_RESULT_RULES 第 2 条）
-                hasMore,
-                note: hasMore
-                    ? '匹配的场次超过 50 场，仅显示最近的 50 场；请让用户缩小范围（按日期或指定教师/学生）'
-                    : `共 ${sessions.length} 场排课`
-            });
-        }
-
-        case 'query_teachers': {
-            if (userType !== 'admin') throw new AppError({ code: 'FORBIDDEN', message: '权限不足' });
-
-            let query = 'SELECT id, name, profession, status FROM teachers';
-            const params = [];
-            const conditions = [];
-            let paramCount = 1;
-
-            if (args.status !== undefined) {
-                conditions.push(`status=$${paramCount++}`);
-                params.push(args.status);
-            }
-
-            if (args.name) {
-                conditions.push(`name LIKE $${paramCount++}`);
-                params.push(`%${args.name}%`);
-            }
-
-            if (conditions.length > 0) {
-                query += ' WHERE ' + conditions.join(' AND ');
-            }
-
-            query += ' ORDER BY id';
-            const result = await db.query(query, params);
-
-            const scope = {
-                status: args.status,
-                keyword: args.name || '',
-                relation: '全部教师'
-            };
-            return queryResult('data_table', '教师列表', result.rows, scope, {
-                note: result.rows.length
-                    ? `共 ${result.rows.length} 位教师`
-                    : `没有匹配的教师（查询条件：${describeScope(scope) || '无筛选'}）`
-            });
-        }
-
-        case 'query_my_students': {
-            // 教师专用：只看与自己相关联的学生（有排课记录 ∪ 班主任绑定）。
-            // 教师端正式接口本来就没有「全校学生列表」，这里不能比正式 UI 更宽。
-            if (userType !== 'teacher') throw new AppError({ code: 'FORBIDDEN', message: '权限不足' });
-
-            const conditions = [];
-            const params = [];
-            // 占位符编号从 3 起：$1 = teacher_id，$2 = 班主任绑定学生 id 数组
-            let paramCount = 3;
-
-            if (args.status !== undefined) {
-                conditions.push(`s.status=$${paramCount++}`);
-                params.push(args.status);
-            }
-            if (args.name) {
-                conditions.push(`s.name LIKE $${paramCount++}`);
-                params.push(`%${args.name}%`);
-            }
-            if (args.nickname) {
-                conditions.push(`s.nickname LIKE $${paramCount++}`);
-                params.push(`%${args.nickname}%`);
-            }
-
-            const whereSql = conditions.length > 0 ? ' AND ' + conditions.join(' AND ') : '';
-            const limitParam = `$${paramCount++}`;
-
-            // 「与我相关」= 与我有排课记录的学生 ∪ 班主任绑定的学生。
-            // 排课来源排除被调走的原课（sqlNotMovedAway）—— 与教师端正式接口的
-            // 「关联学生」口径一致，否则 AI 会把已调整掉的历史学生也列出来。
-            const notMovedAway = courseSessionService.sqlNotMovedAway('ca');
-            const { studentIds: boundIds } = await headTeacherService.getBoundStudentIds(userId);
-            const result = await db.query(`
-                SELECT DISTINCT s.id, s.name, s.nickname, s.profession, s.status
-                FROM students s
-                WHERE (
-                    s.id IN (
-                        SELECT DISTINCT ca.student_id
-                        FROM v_session_pairs ca
-                        WHERE ca.teacher_id = $1 AND ${notMovedAway}
-                    )
-                    OR s.id = ANY($2::int[])
-                )${whereSql}
-                ORDER BY s.name
-                LIMIT ${limitParam}
-            `, [userId, boundIds, ...params, 200]);
-
-            const scope = {
-                relation: '与我排课相关联的学生',
-                status: args.status,
-                keyword: args.name || args.nickname || ''
-            };
-
-            return queryResult('data_table', '我关联的学生', result.rows, scope, {
-                note: result.rows.length
-                    ? `共 ${result.rows.length} 名与你相关联的学生（与你排课相关或你是其班主任）`
-                    : '没有与你相关联的学生（既没有排课记录，也没有班主任绑定）'
-            });
-        }
-
-        case 'query_students': {
-            if (userType !== 'admin') throw new AppError({ code: 'FORBIDDEN', message: '权限不足' });
-
-            let query = 'SELECT id, name, nickname, profession, status FROM students';
-            const params = [];
-            const conditions = [];
-            let paramCount = 1;
-
-            if (args.status !== undefined) {
-                conditions.push(`status=$${paramCount++}`);
-                params.push(args.status);
-            }
-
-            if (args.name) {
-                conditions.push(`name LIKE $${paramCount++}`);
-                params.push(`%${args.name}%`);
-            }
-
-            if (args.nickname) {
-                conditions.push(`nickname LIKE $${paramCount++}`);
-                params.push(`%${args.nickname}%`);
-            }
-
-            if (conditions.length > 0) {
-                query += ' WHERE ' + conditions.join(' AND ');
-            }
-
-            query += ' ORDER BY id';
-            const result = await db.query(query, params);
-
-            const scope = {
-                status: args.status,
-                keyword: args.name || args.nickname || '',
-                relation: '全校学生'
-            };
-
-            return queryResult('data_table', '学生列表', result.rows, scope, {
-                note: result.rows.length
-                    ? `共 ${result.rows.length} 名学生${describeScope(scope) ? `（${describeScope(scope)}）` : ''}`
-                    : `没有匹配的学生${describeScope(scope) ? `（${describeScope(scope)}）` : ''}`
-            });
-        }
-
-        case 'query_schedule_stats': {
-            if (userType !== 'admin') throw new AppError({ code: 'FORBIDDEN', message: '权限不足' });
-
-            const { dimension, startDate, endDate } = args;
-            let query, params = [];
-
-            if (dimension === 'type') {
-                query = `SELECT st.name as category, COUNT(*) as count
-                        FROM v_session_pairs ca
-                        JOIN schedule_types st ON ca.type_id=st.id
-                        WHERE 1=1`;
-            } else if (dimension === 'teacher') {
-                query = `SELECT t.name as category, COUNT(*) as count
-                        FROM v_session_pairs ca
-                        JOIN teachers t ON ca.teacher_id=t.id
-                        WHERE 1=1`;
-            } else {
-                query = `SELECT s.name as category, COUNT(*) as count
-                        FROM v_session_pairs ca
-                        JOIN students s ON ca.student_id=s.id
-                        WHERE 1=1`;
-            }
-
-            let paramCount = 1;
-            if (startDate) {
-                query += ` AND ca.class_date>=$${paramCount++}`;
-                params.push(startDate);
-            }
-            if (endDate) {
-                query += ` AND ca.class_date<=$${paramCount++}`;
-                params.push(endDate);
-            }
-            // 权限落地：L3 仅统计自己创建 + 无主存量
-            if (selfScoped) {
-                query += ` AND (ca.created_by=$${paramCount++} OR ca.created_by IS NULL)`;
-                params.push(userId);
-            }
-
-            query += ' GROUP BY category ORDER BY count DESC LIMIT 20';
-            const result = await db.query(query, params);
-
-            const dimensionLabel = dimension === 'type' ? '课程类型' : dimension === 'teacher' ? '教师' : '学生';
-            const scope = {
-                dimension: dimensionLabel,
-                startDate: args.startDate,
-                endDate: args.endDate,
-                relation: selfScoped ? '自己创建 + 无主存量的排课' : '全部排课'
-            };
-            return queryResult('chart_data', `按${dimensionLabel}统计`, result.rows, scope, {
-                note: result.rows.length
-                    ? `按${dimensionLabel}维度统计，共 ${result.rows.length} 组`
-                    : `该条件下没有可统计的数据（查询条件：${describeScope(scope) || '无筛选'}）`
-            });
-        }
-
-        case 'query_my_overview': {
-            if (userType !== 'teacher' && userType !== 'student') throw new AppError({ code: 'FORBIDDEN', message: '仅教师和学生可查询' });
-
-            const idField = userType === 'teacher' ? 'teacher_id' : 'student_id';
-
-            // 6 个计数用一条语句的条件聚合算完（原来是 6 条并发查询，占 6 条连接）。
-            // v_session_pairs 是「教师 pair × 学生 pair」的交叉积：一场 2 教师 × 2 学生
-            // 的课会占 4 行，直接 COUNT(*) 数的是「人次」不是「场次」。按 DISTINCT
-            // session_id 折回场次口径，与教师端正式接口的统计一致。
-            const r = await db.query(`
-                SELECT
-                    COUNT(DISTINCT session_id) FILTER (WHERE class_date >= CURRENT_DATE - 7) AS week_count,
-                    COUNT(DISTINCT session_id) FILTER (WHERE EXTRACT(YEAR FROM class_date)=EXTRACT(YEAR FROM CURRENT_DATE)
-                                       AND EXTRACT(MONTH FROM class_date)=EXTRACT(MONTH FROM CURRENT_DATE)) AS month_count,
-                    COUNT(DISTINCT session_id) FILTER (WHERE EXTRACT(YEAR FROM class_date)=EXTRACT(YEAR FROM CURRENT_DATE)) AS year_count,
-                    COUNT(DISTINCT session_id) FILTER (WHERE status='pending') AS pending_count,
-                    COUNT(DISTINCT session_id) FILTER (WHERE status='confirmed') AS confirmed_count,
-                    COUNT(DISTINCT session_id) FILTER (WHERE status='cancelled') AS cancelled_count
-                  FROM v_session_pairs WHERE ${idField}=$1
-            `, [userId]);
-            const row = (r.rows || [])[0] || {};
-
-            return queryResult('data_table', '我的总览', {
-                weekSchedules: parseInt(row.week_count || 0),
-                monthSchedules: parseInt(row.month_count || 0),
-                yearSchedules: parseInt(row.year_count || 0),
-                pending: parseInt(row.pending_count || 0),
-                confirmed: parseInt(row.confirmed_count || 0),
-                cancelled: parseInt(row.cancelled_count || 0)
-            }, { relation: `${userType === 'teacher' ? '我' : '我'}的排课（按场次计，不含人次重复）` });
-        }
-
-        case 'query_my_schedules': {
-            if (userType !== 'teacher' && userType !== 'student') throw new AppError({ code: 'FORBIDDEN', message: '仅教师和学生可查询' });
-
-            const idField = userType === 'teacher' ? 'teacher_id' : 'student_id';
-            const joinField = userType === 'teacher' ? 's.name as student_name' : 't.name as teacher_name';
-            // 教师端正式接口（schedule-service.teacherListSchedules）默认排除「被调走的
-            // 原课」（sqlNotMovedAway）—— AI 侧此前没有这个过滤，会把归档的原课也列出来，
-            // 用户在 AI 里看到的课表和正式课表对不上。此处对齐正式接口口径。
-            const notMovedAway = courseSessionService.sqlNotMovedAway('ca');
-
-            let query = `SELECT ca.id, ca.session_id, ca.class_date, ca.start_time, ca.end_time,
-                        ca.location, ca.teacher_uid, ca.student_uid, ca.status,
-                        ${joinField}, st.name as course_type
-                        FROM v_session_pairs ca
-                        JOIN teachers t ON ca.teacher_id=t.id
-                        JOIN students s ON ca.student_id=s.id
-                        JOIN schedule_types st ON ca.type_id=st.id
-                        WHERE ca.${idField}=$1 AND ${notMovedAway}`;
-            const params = [userId];
-            let paramCount = 2;
-
-            if (args.startDate) {
-                query += ` AND ca.class_date>=$${paramCount++}`;
-                params.push(args.startDate);
-            }
-            if (args.endDate) {
-                query += ` AND ca.class_date<=$${paramCount++}`;
-                params.push(args.endDate);
-            }
-            if (args.status) {
-                query += ` AND ca.status=$${paramCount++}`;
-                params.push(args.status);
-            }
-
-            // 取 51 判定 hasMore；个人课表量级小，但口径与 query_schedules 保持一致
-            query += ' ORDER BY ca.class_date DESC, ca.start_time DESC LIMIT 51';
-            const result = await db.query(query, params);
-            const hasMore = result.rows.length > 50;
-            if (hasMore) result.rows.length = 50;
-
-            // 翻译课程类型和状态为中文
-            const translatedData = await Promise.all(result.rows.map(async row => ({
-                ...row,
-                course_type_cn: await translateCourseType(row.course_type),
-                status_cn: translateStatus(row.status)
-            })));
-
-            const scope = {
-                startDate: args.startDate,
-                endDate: args.endDate,
-                status: args.status,
-                relation: userType === 'teacher' ? '我的排课（已排除被调走的原课）' : '我的课程（已排除被调走的原课）'
-            };
-
-            return queryResult('schedule_list', '我的课程', translatedData, scope, {
-                hasMore,
-                note: translatedData.length === 0
-                    ? `没有找到课程记录（查询条件：${describeScope(scope) || '我的全部课程'}）`
-                    : (hasMore ? '匹配的课程超过 50 场，仅显示最近 50 场，请缩小日期范围' : `共 ${translatedData.length} 场课`)
-            });
-        }
-
-        case 'query_my_statistics': {
-            if (userType !== 'student') throw new AppError({ code: 'FORBIDDEN', message: '仅学生可查询学习统计' });
-
-            // 默认查询最近3个月
-            const startDate = args.startDate || new Date(new Date().setMonth(new Date().getMonth() - 3)).toISOString().split('T')[0];
-            const endDate = args.endDate || new Date().toISOString().split('T')[0];
-
-            const [typeStats, monthlyStats] = await Promise.all([
-                db.query(`SELECT st.name as category, st.description as category_cn, COUNT(*) as count
-                    FROM v_session_pairs ca
-                    JOIN schedule_types st ON ca.type_id=st.id
-                    WHERE ca.student_id=$1 AND ca.class_date>=$2 AND ca.class_date<=$3
-                    GROUP BY st.name, st.description ORDER BY count DESC`, [userId, startDate, endDate]),
-                db.query(`SELECT TO_CHAR(ca.class_date, 'YYYY-MM') as month, COUNT(*) as count
-                    FROM v_session_pairs ca
-                    WHERE ca.student_id=$1 AND ca.class_date>=$2 AND ca.class_date<=$3
-                    GROUP BY month ORDER BY month`, [userId, startDate, endDate])
-            ]);
-
-            // 课程类型归一化：大评审 等同 评审（与管理端/教师端/学生端统计口径一致）
-            const REVIEW_ALIASES = ['大评审', '大評審', 'big_review', 'bigreview'];
-            const isReviewAlias = (l) => {
-                const s = String(l == null ? '' : l).trim();
-                return REVIEW_ALIASES.includes(s) || REVIEW_ALIASES.includes(s.toLowerCase());
-            };
-            const mergedTypeStats = [];
-            const typeMap = new Map();
-            (typeStats.rows || []).forEach(r => {
-                const cn = r.category_cn || r.category || '未分类';
-                const key = isReviewAlias(cn) ? '评审' : cn;
-                if (!typeMap.has(key)) {
-                    const entry = { category: key, category_cn: key, count: 0 };
-                    typeMap.set(key, entry);
-                    mergedTypeStats.push(entry);
-                }
-                typeMap.get(key).count += parseInt(r.count, 10) || 0;
-            });
-
-            return queryResult('chart_data', '学习统计', {
-                typeStats: mergedTypeStats,
-                monthlyStats: monthlyStats.rows,
-                period: { startDate, endDate }
-            }, {
-                startDate: args.startDate,
-                endDate: args.endDate,
-                relation: '我的课程统计'
-            });
-        }
-
-        case 'resolve_datetime': {
-            if (userType !== 'admin') throw new AppError({ code: 'FORBIDDEN', message: '仅管理员可解析排课时间' });
-            const parsed = resolveDateTime(args.text || '');
-            const note = parsed.warnings && parsed.warnings.length > 0 ? parsed.warnings.join('；') : '';
-            return {
-                type: 'data_table',
-                title: '时间解析',
-                data: {
-                    input: args.text || '',
-                    resolved: parsed.matched,
-                    date: parsed.date,
-                    dayOfWeek: parsed.dayOfWeek,
-                    weekLabel: parsed.weekLabel,
-                    startTime: parsed.startTime,
-                    endTime: parsed.endTime,
-                    note: note || (parsed.matched ? '' : '解析不完整，请向用户确认缺失信息，不要臆造')
-                }
-            };
-        }
 
         case 'find_available_slots': {
             if (userType !== 'admin') throw new AppError({ code: 'FORBIDDEN', message: '仅管理员可查找时段' });
@@ -2772,7 +2033,6 @@ async function executeDataTool(toolName, args, req) {
                 // 删除已执行的操作
                 await aiOperationStore.deleteOperation(operationId);
 
-
                 const deletedList = operation.schedules.map(row => {
                     return `${toDateKey(row.class_date)} ${row.start_time} ${row.teacher_name}-${row.student_name} ${row.course_type_cn}`;
                 });
@@ -2808,6 +2068,15 @@ async function executeDataTool(toolName, args, req) {
  * @param {number} fallback - 非法或缺失时的取值
  * @returns {number} 0 或负数表示不限制
  */
+/**
+ * 工具结果的默认字符上限。
+ *
+ * 未配置时若按「不限制」处理（0），整段工具输出会被带进 messages 并在后续每一轮
+ * 重发给模型 —— 12 轮上限下 token 用量二次方增长。设一个有限默认值；
+ * 显式配 AI_TOOL_RESULT_MAX_CHARS=0 仍可回到「不限制」。
+ */
+const DEFAULT_TOOL_RESULT_MAX_CHARS = 20000;
+
 function limitFromEnv(envKey, fallback) {
     const raw = process.env[envKey];
     if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
@@ -2823,7 +2092,7 @@ function limitFromEnv(envKey, fallback) {
  * @param {number} maxLen - 最大字符数；<= 0 表示不限制（原样返回）。
  *                          默认取 AI_TOOL_RESULT_MAX_CHARS，未配置即不限制。
  */
-function summarizeToolResult(result, maxLen = limitFromEnv('AI_TOOL_RESULT_MAX_CHARS', 0)) {
+function summarizeToolResult(result, maxLen = limitFromEnv('AI_TOOL_RESULT_MAX_CHARS', DEFAULT_TOOL_RESULT_MAX_CHARS)) {
     let str = JSON.stringify(result);
     // 不限制：直接返回，不做任何裁剪
     if (!(maxLen > 0)) return str;
@@ -2862,8 +2131,6 @@ function summarizeToolResult(result, maxLen = limitFromEnv('AI_TOOL_RESULT_MAX_C
 }
 
 /** 模型能力缓存：{ mtimeMs, models } */
-let _modelsCache = null;
-
 /**
  * 解析「当前模型」的能力（vision / tools / reasoning）。
  * - 已知模型（ai-models.json 有记录）：返回其声明能力。
@@ -2873,13 +2140,6 @@ let _modelsCache = null;
  * @returns {{vision:boolean, tools:boolean, reasoning:boolean, known:boolean}}
  */
 /** 只取主机名用于日志；baseUrl 可能带路径，apiKey 一律不进日志 */
-function safeHostOf(baseUrl) {
-    try {
-        return new URL(baseUrl).host;
-    } catch (_) {
-        return '(invalid)';
-    }
-}
 
 /**
  * 强度分级：strong / standard / weak。
@@ -2890,78 +2150,10 @@ function safeHostOf(baseUrl) {
  * 已知模型一律按目录声明的 reasoning / contextLength 判定；
  * 未知模型（自定义网关）只把明确的弱档名（mini/nano/tiny/1.5）判弱。
  */
-const STRENGTH_CONTEXT_BANDS = [
-    { min: 100000, strength: 'strong' },
-    { min: 32768, strength: 'standard' }
-];
-
-function strengthFromKnownModel(model) {
-    if (model.capabilities && model.capabilities.reasoning) return 'strong';
-    const ctx = Number(model.contextLength);
-    // contextLength 为 null 的目录条目不参与分档，按「够用」处理
-    if (!Number.isFinite(ctx) || ctx <= 0) return 'standard';
-    for (const band of STRENGTH_CONTEXT_BANDS) {
-        if (ctx >= band.min) return band.strength;
-    }
-    return 'weak';
-}
-
-function strengthFromModelId(modelId) {
-    const id = String(modelId || '').toLowerCase();
-    return /mini|nano|tiny|1\.5/.test(id) ? 'weak' : 'standard';
-}
-
-function resolveModelCapabilities(modelId) {
-    const fallback = {
-        vision: false,
-        tools: true,
-        reasoning: false,
-        strength: strengthFromModelId(modelId),
-        _known: false
-    };
-    if (!modelId) return fallback;
-    try {
-        const modelsFilePath = path.join(__dirname, '../data/ai-models.json');
-        const stat = fs.statSync(modelsFilePath);
-        if (!_modelsCache || _modelsCache.mtimeMs !== stat.mtimeMs) {
-            _modelsCache = { mtimeMs: stat.mtimeMs, models: JSON.parse(fs.readFileSync(modelsFilePath, 'utf8')) };
-        }
-        for (const models of Object.values(_modelsCache.models)) {
-            if (!Array.isArray(models)) continue;
-            const m = models.find(x => x.id === modelId);
-            if (m && m.capabilities) {
-                return {
-                    vision: !!m.capabilities.vision,
-                    tools: !!m.capabilities.tools,
-                    reasoning: !!m.capabilities.reasoning,
-                    strength: strengthFromKnownModel(m),
-                    _known: true
-                };
-            }
-        }
-    } catch (_) { /* 读文件失败则走 fallback */ }
-    return fallback;
-}
 
 /**
  * 工具名称 → 用户友好的进度消息
  */
-function getToolProgressMessage(toolNames) {
-    const messages = {
-        query_teachers: '正在查询教师信息...',
-        query_students: '正在查询学生信息...',
-        query_schedules: '正在查询排课记录...',
-        query_schedule_stats: '正在查询排课统计...',
-        create_schedule_preview: '正在生成排课预览...',
-        preview_schedule_update: '正在生成修改预览...',
-        preview_schedule_deletion: '正在生成删除预览...',
-        confirm_schedule_creation: '正在创建排课...',
-        confirm_operation: '正在执行操作...',
-    };
-    const unique = [...new Set(toolNames)];
-    const msgs = unique.map(n => messages[n]).filter(Boolean);
-    return msgs.length > 0 ? msgs[0] : '正在处理数据...';
-}
 
 function writeSSEError(res, err, requestId) {
     const normalized = normalizeError(err);
@@ -3011,7 +2203,6 @@ const query = asyncHandler(async (req, res) => {
     log(isAction
         ? `action=${action.type}`
         : `question="${(question || '').slice(0, 120).replace(/\n/g, ' ')}" history=${Array.isArray(history) ? history.length : 0} images=${Array.isArray(images) ? images.length : 0}`);
-
 
     // 会话落库（质量闭环）：失败绝不影响主流程 —— 记日志后照常回答。
     // action（确认类）不走 LLM，不作为问答轮落库。
@@ -3317,7 +2508,9 @@ const query = asyncHandler(async (req, res) => {
         // AI_HISTORY_TURNS：只保留最近 N 轮；未配置 / <=0 表示不限制，全部保留。
         // 上下文窗口（agnes-3.0-flash 为 512K）足够大时，交给模型自己处理即可。
         const maxTurns = limitFromEnv('AI_HISTORY_TURNS', 0);
-        const recentHistory = maxTurns > 0 ? history.slice(-maxTurns) : history;
+        // 先过角色白名单（去掉 system/tool 等注入角色），再按轮数截断
+        const safeHistory = sanitizeHistory(history);
+        const recentHistory = maxTurns > 0 ? safeHistory.slice(-maxTurns) : safeHistory;
         messages.push(...recentHistory);
     }
 
@@ -3477,7 +2670,7 @@ const query = asyncHandler(async (req, res) => {
             }
 
             try {
-                const result = await executeDataTool(name, args, req);
+                const result = await executeDataTool(name, args, req, { fromModel: true });
                 toolFailures.delete(name);
                 toolsUsed.push(name);
                 toolResults.push({ tool: name, args, result });
@@ -3814,30 +3007,6 @@ const QUICK_ACTIONS = {
         my_today: () => ({ tool: 'query_my_schedules', args: { startDate: todayStr(), endDate: todayStr() }, answer: '今日课程安排：' }),
     }
 };
-
-function todayStr() {
-    return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
-}
-
-function mondayOfThisWeek() {
-    const now = new Date();
-    // en-CA 给 YYYY-MM-DD；周一偏移 = (getDay()+6)%7
-    const monday = new Date(now);
-    monday.setDate(now.getDate() - ((now.getDay() + 6) % 7));
-    return monday.toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
-}
-
-function fridayOfThisWeek() {
-    const d = new Date(mondayOfThisWeek() + 'T00:00:00+08:00');
-    d.setDate(d.getDate() + 4);
-    return d.toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
-}
-
-function sundayOfThisWeek() {
-    const d = new Date(mondayOfThisWeek() + 'T00:00:00+08:00');
-    d.setDate(d.getDate() + 6);
-    return d.toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
-}
 
 const quickQuery = asyncHandler(async (req, res) => {
     const { key } = req.body || {};
