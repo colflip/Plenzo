@@ -14,7 +14,7 @@ const SchemaHelper = require('../utils/schema-helper');
 const { buildScopeClause, canTouchRecord, requiresOwnDataScope, applyOwnerScope } = require('../utils/admin-permissions');
 const courseSessionService = require('./course-session-service');
 // 「在职 pair」的 SQL 谓词唯一出口（两种口径不等价，见 course-session-service 里的注释）
-const { sqlActivePair, sqlActivePairJsonb, sqlActiveTeacherPairJsonb, sqlNotMovedAway, sqlStudentSwapped } = courseSessionService;
+const { sqlActivePair, sqlActivePairJsonb, sqlActiveTeacherPairJsonb, sqlNotMovedAway, sqlStudentSwapped, sqlSwappedJoin } = courseSessionService;
 // 班主任（head-teacher）与学生绑定关系的唯一解析入口，避免各处再抄一份 CSV 解析
 const headTeacherService = require('./head-teacher-service');
 // 类型归一的唯一实现（与浏览页统计、Excel 导出共用同一份规则）
@@ -37,6 +37,11 @@ const TEACHER_PAIR_KEYS = ['teacher_uid', 'uid', 'teacher_id', 'category', 'type
     'lifecycle', 'status', 'teacher_rating', 'teacher_comment'];
 const STUDENT_PAIR_KEYS = ['student_uid', 'student_id', 'family_participants'];
 const PAIR_KEYS = [...TEACHER_PAIR_KEYS, ...STUDENT_PAIR_KEYS];
+
+// 课程类型列表的进程内缓存（见 getScheduleTypes）。写路径显式失效，TTL 仅兜底。
+const SCHEDULE_TYPES_TTL_MS = 60 * 1000;
+let scheduleTypesCache = null;
+let scheduleTypesCacheExpiry = 0;
 
 /** 学生身份集合是否变了（只比 student_id；pair uid 沿用不算没换人） */
 function studentIdsChanged(currentStudents, nextStudents) {
@@ -137,10 +142,12 @@ async function archiveAndCreateAdjustedSession(session, body, actor, version, q)
         }
     } else {
         // 原场次：在职 pair（含上一次调整留下的 adjusted 活跃 pair）只归档，
-        // 学生与 header 原样保留
-        for (const pair of activePairs) {
-            const r = await courseSessionService.adjustTeacherPair(
-                session.id, pair.uid, {}, actor, curVersion, current, { detach: true, tx: q }
+        // 学生与 header 原样保留。
+        // 一次批量归档全部在职 pair（原来逐位调 adjustTeacherPair，每位一次
+        // 「写前读整场 + UPDATE + 状态审计 + 变更审计」≈4 次远程往返）。
+        if (activePairs.length > 0) {
+            const r = await courseSessionService.archiveTeacherPairs(
+                session.id, activePairs.map(p => p.uid), actor, '作废+挪场：原课调走', curVersion, q
             );
             if (r.notFound) {
                 throw new AppError({ code: 'RESOURCE_NOT_FOUND', statusCode: 404, message: '排课不存在' });
@@ -244,7 +251,7 @@ const minutesOf = (t) => {
  * availability 行的 start_time/end_time **恒为全天**（availability-service.js:218/352/461
  * 写入 '00:00:00','23:59:59'），教师/学生真正「哪一档开放」只记在
  * morning/afternoon/evening_available 三列上。过去「可用教师/学生」查询只看
- * `status = 'available'` + 一个永远成立的全天 OVERLAPS，于是把「上午已关闭」的教师
+ * `status = 'available'` + 一个永远成立的全天时段比较，于是把「上午已关闭」的教师
  * 照样列为上午可用，管理员据此把人排进他不出现在的时间。
  *
  * 给了 timeSlot 就查那一档；只给起止时间时，按窗口与各档的交集要求相应档位为 1。
@@ -308,14 +315,14 @@ class ScheduleService {
             JOIN teacher_daily_availability ta ON t.id = ta.teacher_id
             WHERE ta.date = $1
             AND ta.status = 'available'
-            AND (ta.start_time, ta.end_time) OVERLAPS ($2::time, $3::time)
+            AND ta.start_time < $3::time AND ta.end_time > $2::time
             ${availabilitySlotPredicate(timeSlot, qStart, qEnd, 'ta')}
             AND NOT EXISTS (
                 SELECT 1
                 FROM course_sessions cs
                 WHERE cs.teacher_ids @> ARRAY[t.id]
                 AND cs.class_date = $1
-                AND (cs.start_time, cs.end_time) OVERLAPS ($2::time, $3::time)
+                AND cs.start_time < $3::time AND cs.end_time > $2::time
                 AND EXISTS (
                     SELECT 1 FROM jsonb_array_elements(cs.teachers) e
                      WHERE ${sqlActiveTeacherPairJsonb('t.id', 'e')}
@@ -349,14 +356,14 @@ class ScheduleService {
             JOIN student_daily_availability sa ON s.id = sa.student_id
             WHERE sa.date = $1
             AND sa.status = 'available'
-            AND (sa.start_time, sa.end_time) OVERLAPS ($2::time, $3::time)
+            AND sa.start_time < $3::time AND sa.end_time > $2::time
             ${availabilitySlotPredicate(timeSlot, qStart, qEnd, 'sa')}
             AND NOT EXISTS (
                 SELECT 1
                 FROM course_sessions cs
                 WHERE cs.student_ids @> ARRAY[s.id]
                 AND cs.class_date = $1
-                AND (cs.start_time, cs.end_time) OVERLAPS ($2::time, $3::time)
+                AND cs.start_time < $3::time AND cs.end_time > $2::time
                 AND EXISTS (
                     SELECT 1 FROM jsonb_array_elements(cs.teachers) e
                      WHERE ${sqlActivePairJsonb('e')}
@@ -383,7 +390,7 @@ class ScheduleService {
         const qEnd = endTime || slotEnd;
 
         /**
-         * 时间与 getAvailableTeachers 用同一条守卫：缺时间时 `(a,b) OVERLAPS (NULL::time, NULL::time)`
+         * 时间与 getAvailableTeachers 用同一条守卫：缺时间时比较结果恒为 NULL（不命中）
          * 结果是 NULL，UNION 的每个分支都返回空集，于是接口回 `{hasConflicts:false}` ——
          * 前端显示「无冲突」，而实际上什么都没查（审查报告 P2-5）。
          * 「没有冲突」和「无法判断」必须区分开，后者只能是 400。
@@ -420,7 +427,7 @@ class ScheduleService {
                     FROM course_sessions cs
                    WHERE cs.teacher_ids @> ARRAY[$1::int]
                      AND cs.class_date = $3
-                     AND (cs.start_time, cs.end_time) OVERLAPS ($4::time, $5::time)
+                     AND cs.start_time < $5::time AND cs.end_time > $4::time
                      AND ${ACTIVE_TEACHER.replace('$TID', '$1')}${NOT_SELF}
                    LIMIT 1)
                  UNION ALL
@@ -428,7 +435,7 @@ class ScheduleService {
                     FROM course_sessions cs
                    WHERE cs.student_ids @> ARRAY[$2::int]
                      AND cs.class_date = $3
-                     AND (cs.start_time, cs.end_time) OVERLAPS ($4::time, $5::time)
+                     AND cs.start_time < $5::time AND cs.end_time > $4::time
                      AND ${ACTIVE_ANY}${NOT_SELF}
                    LIMIT 1)
              ) hits ORDER BY prio LIMIT 1`,
@@ -604,10 +611,26 @@ class ScheduleService {
 
     /**
      * 获取所有课程类型
+     *
+     * 60s 进程内缓存：这张表近似静态，但被校验/提示/AI 提示词每条请求重读。
+     * 管理端写路径（create/update/delete）调用 invalidateScheduleTypesCache()
+     * 立即失效，所以 TTL 只是兜底，不是唯一失效手段。
      */
     async getScheduleTypes() {
+        const now = Date.now();
+        if (scheduleTypesCache && now < scheduleTypesCacheExpiry) {
+            return scheduleTypesCache;
+        }
         const result = await db.query('SELECT * FROM schedule_types ORDER BY name');
+        scheduleTypesCache = result.rows;
+        scheduleTypesCacheExpiry = now + SCHEDULE_TYPES_TTL_MS;
         return result.rows;
+    }
+
+    /** 课程类型写路径后调用：让下一次读重新查库 */
+    invalidateScheduleTypesCache() {
+        scheduleTypesCache = null;
+        scheduleTypesCacheExpiry = 0;
     }
 
     /**
@@ -664,6 +687,7 @@ class ScheduleService {
                 -- 口径唯一源在 course-session-service.sqlStudentSwapped
                 ${sqlStudentSwapped('ca')} AS student_swapped
             FROM v_session_pairs ca
+            ${sqlSwappedJoin('ca')}
             JOIN teachers t ON ca.teacher_id = t.id
             JOIN students s ON ca.student_id = s.id
             LEFT JOIN schedule_types stt ON ca.type_id = stt.id
@@ -849,6 +873,7 @@ class ScheduleService {
                 vp.family_participants,
                 vp.version
             FROM v_session_pairs vp
+            ${sqlSwappedJoin('vp')}
             JOIN students s ON vp.student_id = s.id
             JOIN teachers t ON vp.teacher_id = t.id
             JOIN schedule_types stt ON vp.type_id = stt.id
@@ -872,8 +897,10 @@ class ScheduleService {
             sql += ` AND ${sqlNotMovedAway('vp')}`;
         }
 
-        // 过滤删除状态：允许正常与暂停，但不显示删除
-        sql += ` AND t.status <> -1 AND s.status <> -1`;
+        // 过滤人员状态：与列表 / 今日排课 / 导出同一套口径（= 1，排除暂停与删除）。
+        // 原来这里用 `<> -1`（含暂停），于是暂停的教师在周视图网格里看得见、
+        // 在列表与导出里却消失 —— 同一个人两个视图两个答案。
+        sql += ` AND t.status = 1 AND s.status = 1`;
         if (teacher_id) {
             sql += ` AND vp.teacher_id = $${params.length + 1}`;
             params.push(teacher_id);
@@ -1392,17 +1419,12 @@ class ScheduleService {
             throw new AppError({ code: 'RESOURCE_NOT_FOUND', statusCode: 404, message: '未找到排课记录' });
         }
 
-        // 确认收敛到 setTeacherStatus（原地重建，只改生命周期位，类别位保留）。
-        // 没指定 teacher_uid 时确认本场全部教师 pair —— 与旧的「整行置 confirmed」语义等价。
+        // 确认收敛到 setTeacherStatus 的单语句形态，但一次改掉本场全部（或指定）教师 pair，
+        // 而不是逐人串行「写前读 + UPDATE + 审计」（4 位教师≈12 次远程往返）。
         if (adminConfirmed) {
             const actor = { id: req.user && req.user.id, actorType: 'admin' };
-            const session = await courseSessionService.getSessionById(id);
-            const uids = req.body.teacher_uid
-                ? [req.body.teacher_uid]
-                : (session.teachers || []).map(p => p.uid);
-            for (const uid of uids) {
-                await courseSessionService.setTeacherStatus(id, uid, 'confirmed', actor, req.body.notes);
-            }
+            const uids = req.body.teacher_uid ? [req.body.teacher_uid] : null;
+            await courseSessionService.confirmTeacherPairs(id, uids, actor, req.body.notes);
         }
 
         return { message: '课程确认状态更新成功' };
@@ -1434,6 +1456,7 @@ class ScheduleService {
                 sty.name as schedule_type,
                 sty.description as schedule_type_cn
             FROM v_session_pairs ca
+            ${sqlSwappedJoin('ca')}
             JOIN students st ON ca.student_id = st.id
             JOIN schedule_types sty ON ca.type_id = sty.id
             JOIN teachers t ON ca.teacher_id = t.id
@@ -1680,6 +1703,7 @@ class ScheduleService {
                 st.name as student_name, st.id as student_id,
                 sty.name as schedule_type, sty.description as schedule_type_cn
             FROM v_session_pairs ca
+            ${sqlSwappedJoin('ca')}
             JOIN students st ON ca.student_id = st.id
             JOIN schedule_types sty ON ca.type_id = sty.id
             JOIN teachers t ON ca.teacher_id = t.id
@@ -1763,48 +1787,57 @@ class ScheduleService {
         const scope = buildScopeClause(req && req.user, 'v_session_pairs');
         let scopeSql = '';
         const params = [];
+        // 窗口边界按**北京日历**算后作为参数传入：数据库会话时区钉在 UTC，
+        // 用 DATE_TRUNC('month', CURRENT_DATE) 会在北京 11-01 00:00–08:00 仍算成 10 月
+        // （与 P1-17 修过的其它路径同一类问题）。
+        const beijingNow = new Date();
+        const monthWindow = beijingMonthWindow(beijingNow);
+        const weekWindow = beijingWeekWindow(beijingNow);
+        // 年份也取北京日历的（不用 getUTCFullYear —— 北京元旦前后 UTC 年份会差 1）
+        const beijingYear = beijingCalendarParts(beijingNow).year;
+        const yearStart = `${beijingYear}-01-01`;
+        const nextYearStart = `${beijingYear + 1}-01-01`;
+        // 参数顺序：$1 = actorId（仅 L3 有）、$2..$5 = 月起/月末/周起/周止/年起/次年起
+        const pMonthStart = params.length + 2;
+        const pMonthEnd = params.length + 3;
+        const pWeekStart = params.length + 4;
+        const pWeekEnd = params.length + 5;
+        const pYearStart = params.length + 6;
+        const pNextYearStart = params.length + 7;
+        params.push(monthWindow.startDate, monthWindow.endDate,
+            weekWindow.startDate, weekWindow.endDate, yearStart, nextYearStart);
         if (scope) {
-            params.push(scope.actorId);
+            params.unshift(scope.actorId);
             scopeSql = ` AND ${scope.clause.replace('$ACTOR_ID', '$1')}`;
         }
-        // 8 个指标压在同一条语句的 subselect 里。多几个 subselect 不多一次往返，
-        // 而前端原来是「另外拉 /admin/schedules 全量（实测 164KB / 2.6s）再在浏览器里数
-        // 本周/本年/已完成/已取消」—— 4 个整数换一次全量传输，这里把它换掉。
+        // 7 个排课指标压在同一条语句里、且只扫描一次视图。旧写法是 7 个各自
+        // `FROM v_session_pairs` 的子查询 —— 视图是 teachers × students 的叉积，
+        // 每个子查询都把它完整展开一遍（管理员落地页最贵的查询）。改成一次扫描 +
+        // 聚合 FILTER，每行的谓词与旧写法逐字一致，只是在扫描时判定一次。
         //
         // 课程统计口径（业务裁定）：已取消 / 已调整（modified_away）= 这场课已经没了，
-        // 月/周/年/总计都不计它，所以用 sqlActivePair 而不是 sqlNotMovedAway ——
-        // 后者只藏「被调走的原课」，会把 cancelled 一并数进总数里。
+        // 月/周/年/总计都不计它，所以用 active 谓词而不是「仅隐藏被调走的原课」——
+        // 后者只藏 modified_away，会把 cancelled 一并数进总数里。
         // 已取消另有独立指标位可见；费用不受这条口径约束（课取消了路可能已经跑过，
         // 仍要报销），口径分界的用例见 __tests__/services/export/status-scope-split.test.js。
-        const COUNTABLE = sqlActivePair(null);
+        const active = sqlActivePair(null);
         const stats = await db.query(`
                 SELECT
                     (SELECT COUNT(*) FROM teachers) as teacher_count,
                     (SELECT COUNT(*) FROM students) as student_count,
-                    (SELECT COUNT(DISTINCT session_id) FROM v_session_pairs
-                       WHERE class_date >= DATE_TRUNC('month', CURRENT_DATE)
-                         AND ${COUNTABLE}${scopeSql}) as monthly_schedules,
-                    (SELECT COUNT(DISTINCT session_id) FROM v_session_pairs
-                       WHERE status = 'pending'
-                         AND ${COUNTABLE}${scopeSql}) as pending_count,
-                    (SELECT COUNT(DISTINCT session_id) FROM v_session_pairs
-                       WHERE ${COUNTABLE}${scopeSql}) as total_schedules,
+                    COUNT(DISTINCT session_id) FILTER (WHERE class_date BETWEEN $${pMonthStart}::date AND $${pMonthEnd}::date AND ${active}) as monthly_schedules,
+                    COUNT(DISTINCT session_id) FILTER (WHERE status = 'pending' AND ${active}) as pending_count,
+                    COUNT(DISTINCT session_id) FILTER (WHERE ${active}) as total_schedules,
                     -- 本周：周一为一周之首，与前端原来的 getDay() 折算口径一致
-                    (SELECT COUNT(DISTINCT session_id) FROM v_session_pairs
-                       WHERE class_date >= DATE_TRUNC('week', CURRENT_DATE)
-                         AND class_date < DATE_TRUNC('week', CURRENT_DATE) + INTERVAL '7 days'
-                         AND ${COUNTABLE}${scopeSql}) as weekly_schedules,
-                    (SELECT COUNT(DISTINCT session_id) FROM v_session_pairs
-                       WHERE class_date >= DATE_TRUNC('year', CURRENT_DATE)
-                         AND class_date < DATE_TRUNC('year', CURRENT_DATE) + INTERVAL '1 year'
-                         AND ${COUNTABLE}${scopeSql}) as yearly_schedules,
-                    (SELECT COUNT(DISTINCT session_id) FROM v_session_pairs
-                       WHERE status = 'completed' AND ${COUNTABLE}${scopeSql}) as completed_schedules,
-                    -- 已取消是「不计入总数、但要看得见」的那一档，不能再叠 COUNTABLE
-                    (SELECT COUNT(DISTINCT session_id) FROM v_session_pairs
-                       WHERE status = 'cancelled'${scopeSql}) as cancelled_schedules
+                    COUNT(DISTINCT session_id) FILTER (WHERE class_date BETWEEN $${pWeekStart}::date AND $${pWeekEnd}::date AND ${active}) as weekly_schedules,
+                    COUNT(DISTINCT session_id) FILTER (WHERE class_date >= $${pYearStart}::date
+                         AND class_date < $${pNextYearStart}::date AND ${active}) as yearly_schedules,
+                    COUNT(DISTINCT session_id) FILTER (WHERE status = 'completed' AND ${active}) as completed_schedules,
+                    -- 已取消是「不计入总数、但要看得见」的那一档，不能再叠 active
+                    COUNT(DISTINCT session_id) FILTER (WHERE status = 'cancelled') as cancelled_schedules
+                FROM v_session_pairs
+                WHERE TRUE${scopeSql}
             `, params);
-
         const rows = (stats && stats.rows) ? stats.rows : (Array.isArray(stats) ? stats : []);
         if (!rows[0]) {
             return {
@@ -1868,13 +1901,13 @@ class ScheduleService {
     async adminDailyScheduleStats(req) {
         let { startDate, endDate } = req.query;
 
-        if (!startDate || startDate === '') {
-            const now = new Date();
-            startDate = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0];
-        }
-        if (!endDate || endDate === '') {
-            const now = new Date();
-            endDate = new Date(now.getFullYear(), now.getMonth() + 1, 0).toISOString().split('T')[0];
+        // 缺省「本月」按北京日历取（shared-utils 唯一实现）。
+        // 原写法 `new Date(y, m, 1).toISOString()` 是「宿主本地时区构造 + UTC 渲染」，
+        // 在非 UTC 宿主上会整体差一天/差一月（P1-17 同一类问题）。
+        if (!startDate || startDate === '' || !endDate || endDate === '') {
+            const window = beijingMonthWindow(new Date());
+            if (!startDate || startDate === '') startDate = window.startDate;
+            if (!endDate || endDate === '') endDate = window.endDate;
         }
 
         const dateExpr = 'ca.class_date';

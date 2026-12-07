@@ -7,6 +7,7 @@ const logger = require('../utils/logger.js');
 const db = require('../db/db');
 const crypto = require('crypto');
 const { statusPathPredicate, CATEGORIES } = require('../services/course-session-service');
+const { beijingDateAndTime } = require('../utils/shared-utils');
 
 /**
  * Retry helper for transient errors.
@@ -37,6 +38,11 @@ async function withRetry(fn, { retries = 3, delayMs = 500 } = {}) {
  */
 
 /**
+ * 「今天」与「现在」由调用方按**北京日历**算好后作为 $3/$4 传入，
+ * 不用数据库的 CURRENT_DATE / CURRENT_TIME —— 会话时区钉在 UTC，
+ * 而 end_time 是北京墙上时间，混用会让「已完成」整体滞后约 8 小时
+ * （北京 09:00–10:00 的课要到北京 18:00 才被判已过时间）。
+ *
  * 候选谓词是以文本内插进 SQL 的，这是**有意**的，不是漏参数化（审查报告 P3-3）：
  * `@?` 只有在右操作数是常量 jsonpath 时才走 GIN(jsonb_path_ops) 索引，改成 `$n::jsonpath`
  * 会让整批候选扫描退化成全表。所以守的是「插进来的值必须只能是枚举生成的那个形状」。
@@ -60,8 +66,8 @@ const BATCH_SQL = (rawPredicate) => {
     return `
 WITH cand AS (
     SELECT id, teachers FROM course_sessions
-     WHERE (class_date < CURRENT_DATE
-            OR (class_date = CURRENT_DATE AND end_time < CURRENT_TIME))
+     WHERE (class_date < $3::date
+            OR (class_date = $3::date AND end_time < $4::time))
        AND teachers @? '${candidatePredicate}'
        -- ^ 粗筛：必须枚举状态字面量，否则走不到 GIN(jsonb_path_ops) 索引
        -- 细筛：@? 只看 status，看不到审计插入处追加的 auto_at IS NULL 条件。
@@ -120,10 +126,14 @@ async function updateScheduleStatus() {
         const codes = CATEGORIES.flatMap(c => ['pending', 'confirmed'].map(l => `${c}.${l}`));
         const sql = BATCH_SQL(statusPathPredicate(codes));
 
+        // 「今天」与「现在」按北京日历算：数据库会话时区是 UTC，而 end_time 是
+        // 北京墙上时间，用 CURRENT_DATE/CURRENT_TIME 会让「已完成」滞后约 8 小时。
+        const beijingNow = beijingDateAndTime(new Date());
+
         while (true) {
             batchNo++;
             // 一次往返完成「筛候选 + 改状态 + 写审计」
-            const res = await withRetry(() => db.query(sql, [500, `auto_status_update_job:${runId}`]));
+            const res = await withRetry(() => db.query(sql, [500, `auto_status_update_job:${runId}`, beijingNow.date, beijingNow.time]));
             const changed = (res.rows || []).length;
             if (changed === 0) break;
 

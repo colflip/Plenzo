@@ -192,6 +192,31 @@ function beijingCalendarParts(date = new Date()) {
 }
 
 /**
+ * 北京日历日 + 墙钟时间（HH:MM:SS）。
+ *
+ * 自动完成作业要拿「今天几点」去和 course_sessions.end_time（TIME 类型的北京墙钟）
+ * 比大小。end_time 是墙钟（不是 UTC 瞬时点），所以比较的两边都必须是北京时间。
+ * 之前用数据库的 CURRENT_TIME（UTC）比，会让「已完成」整体滞后约 8 小时。
+ *
+ * 用 Intl 取时分秒，不做 `getUTCHours() + 8` 的手工偏移 ——
+ * 那在 UTC 20:00 会算出 28 点。
+ */
+function beijingDateAndTime(date = new Date()) {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Shanghai',
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit',
+        hour12: false
+    }).formatToParts(date);
+    const pick = (t) => Number(parts.find(p => p.type === t).value);
+    const p2 = (n) => String(n).padStart(2, '0');
+    return {
+        date: `${pick('year')}-${p2(pick('month'))}-${p2(pick('day'))}`,
+        time: `${p2(pick('hour'))}:${p2(pick('minute'))}:${p2(pick('second'))}`
+    };
+}
+
+/**
  * 北京日历日 YYYY-MM-DD（接受 Date / 类日期字符串）。
  * 不设默认值：缺日期必须返回空串，不能被悄悄当成「今天」而错挂到当前窗口。
  */
@@ -244,6 +269,7 @@ module.exports = {
     toDateKey,
     toBeijingDateKey,
     beijingCalendarParts,
+    beijingDateAndTime,
     beijingMonthWindow,
     beijingWeekWindow,
     normTime,

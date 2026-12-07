@@ -11,6 +11,7 @@ const db = require('../db/db');
 const { recordAudit } = require('../middleware/audit');
 const logger = require('../utils/logger');
 const { AppError } = require('../middleware/error');
+const scheduleService = require('./schedule-service');
 
 /** 列出全部课程类型（按 id 升序） */
 async function listScheduleTypes() {
@@ -35,6 +36,7 @@ async function createScheduleType({ name, description }, req) {
     );
 
     await recordAudit(req, { op: 'create_schedule_type', details: { name, description } });
+    scheduleService.invalidateScheduleTypesCache();
     return result.rows[0];
 }
 
@@ -59,6 +61,7 @@ async function updateScheduleType(id, { name, description }, req) {
     }
 
     await recordAudit(req, { op: 'update_schedule_type', entityId: id, details: { name, description } });
+    scheduleService.invalidateScheduleTypesCache();
     return result.rows[0];
 }
 
@@ -110,6 +113,7 @@ async function deleteScheduleType(id, req) {
     }
 
     await recordAudit(req, { op: 'delete_schedule_type', entityId: id });
+    scheduleService.invalidateScheduleTypesCache();
     return null;
 }
 
