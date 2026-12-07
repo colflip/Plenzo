@@ -137,6 +137,14 @@ async function verifySession(raw) {
         });
     }
 
+    // 权限级别以数据库为准：管理员把某人降级后，他手里的旧令牌还带着签发时的旧级别，
+    // 令牌自然过期前（实测 24h / 记住我是 30d）降级不会生效。
+    // 查库失败（session.permissionLevel 为 undefined）时保留令牌里的值，
+    // 不因为一次数据库抖动就误判权限。
+    if (session.permissionLevel != null) {
+        decoded.permissionLevel = session.permissionLevel;
+    }
+
     return decoded;
 }
 

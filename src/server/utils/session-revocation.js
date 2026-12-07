@@ -19,9 +19,12 @@ const logger = require('./logger');
 
 const SESSION_CACHE_TTL_MS = 30 * 1000;
 
-/** userType → 取状态用的列（管理员表没有 status，只查存在性） */
+/** userType → 取状态用的列（管理员表没有 status，只查存在性）
+ *  administrator.permission_level 是「权限级别」，必须每次复核都读 ——
+ *  否则管理员把某人从 L1 降到 L3 后，对方手里的旧令牌还带着 L1，
+ *  降级在令牌自然过期前形同虚设（审查报告 critical 项）。*/
 const ACCOUNT_QUERY = {
-    admin: 'SELECT id AS found FROM administrators WHERE id = $1',
+    admin: 'SELECT id AS found, permission_level FROM administrators WHERE id = $1',
     teacher: 'SELECT id AS found, status FROM teachers WHERE id = $1',
     student: 'SELECT id AS found, status FROM students WHERE id = $1'
 };
@@ -54,7 +57,7 @@ function interpretAccount(row) {
 }
 
 /**
- * @returns {Promise<{alive:boolean, reason?:string}>}
+ * @returns {Promise<{alive:boolean, reason?:string, permissionLevel?:number}>}
  */
 async function checkAccount(userType, id) {
     const sql = ACCOUNT_QUERY[userType];
@@ -67,10 +70,14 @@ async function checkAccount(userType, id) {
     let result;
     try {
         const r = await db.query(sql, [id]);
-        result = { ...interpretAccount((r.rows || [])[0]), at: now };
+        const row = (r.rows || [])[0];
+        // 权限级别以数据库为准：读到就带回去，读不到（教师/学生表没有这列）就不猜。
+        const level = row && row.permission_level != null ? Number(row.permission_level) : undefined;
+        result = { ...interpretAccount(row), permissionLevel: level, at: now };
         cache.set(cacheKey(userType, id), result);
     } catch (error) {
         logger.warn('[session] 账号状态读取失败，本次按放行处理:', (error && error.message || '').slice(0, 120));
+        // 查库失败时权限级别也读不到 → 调用方退回令牌里的旧值（不放行成 L1，也不误判成 L3）
         result = { alive: true };
     }
     return result;
