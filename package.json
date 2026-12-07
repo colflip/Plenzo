@@ -25,14 +25,14 @@
   "scripts": {
     "start": "node src/server/app.js",
     "dev": "nodemon src/server/app.js",
-    "test": "jest",
-    "test:unit": "jest 'tests/(unit|frontend)/'",
-    "test:integration": "jest --testMatch '**/tests/(integration|performance)/**/*.test.js' --setupFilesAfterEnv '<rootDir>/tests/setup.js'",
-    "test:performance": "jest --testMatch '**/__tests__/performance/**/*.perf.js'",
+    "test": "NODE_OPTIONS=--experimental-vm-modules jest",
+    "test:unit": "NODE_OPTIONS=--experimental-vm-modules jest 'tests/(unit|frontend)/'",
+    "test:integration": "NODE_OPTIONS=--experimental-vm-modules jest --testMatch '**/tests/(integration|performance)/**/*.test.js' --setupFilesAfterEnv '<rootDir>/tests/setup.js'",
+    "test:performance": "NODE_OPTIONS=--experimental-vm-modules jest --testMatch '**/__tests__/performance/**/*.perf.js'",
     "test:workers": "npm --prefix workers/plenzo-router test",
     "test:all": "npm test && npm run test:workers",
-    "test:watch": "jest --watch",
-    "test:coverage": "jest --coverage"
+    "test:watch": "NODE_OPTIONS=--experimental-vm-modules jest --watch",
+    "test:coverage": "NODE_OPTIONS=--experimental-vm-modules jest --coverage"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.0.2",

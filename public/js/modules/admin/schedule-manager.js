@@ -12,6 +12,7 @@ import {
     captureWeekMobileViewToClipboard
 } from '../../components/schedule-view-capture.js';
 import { syncToggleButton } from '../shared/view-utils.js';
+import { renderTableErrorRow } from '../shared/error-ui.js';
 import { setupWeekViewExportButton, buildCardTeacherArea } from '../shared/schedule-view-utils.js';
 import {
     initPairForm, resetPairRows, fillPairRows, collectPairs, refitPairSelects

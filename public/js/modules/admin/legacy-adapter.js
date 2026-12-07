@@ -297,7 +297,7 @@ const STATS_LOADING_MIN_MS = 450;
 // 折算口径与单人卡同源（StatsLogic.accumulateConvertedType：线上等同线下、半次入户 0.5、
 // 评审记录 = 1 评审 + 0.5 入户、大评审 等同 评审；大评审已在 stats-plugins 归一为 评审）。
 
-window.renderDailySummaryPanel = renderDailySummaryPanel;
+
 
 // --- Chart Rendering Implementations ---
 

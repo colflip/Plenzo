@@ -19,7 +19,11 @@ const securityHeaders = helmet({
             scriptSrc: [
                 "'self'",
                 'cdn.jsdelivr.net',
-                'cdnjs.cloudflare.com'
+                'cdnjs.cloudflare.com',
+                // Cloudflare Web Analytics 的自动注入 beacon：流量经 CF 代理且面板开启
+                // Analytics 时，CF 会往 HTML 里插 static.cloudflareinsights.com/beacon.min.js，
+                // 不放行则被 CSP 拦截、Analytics 无数据。
+                'static.cloudflareinsights.com'
             ],
             styleSrc: [
                 "'self'",
@@ -39,6 +43,8 @@ const securityHeaders = helmet({
             ],
             connectSrc: [
                 "'self'",
+                // CF Web Analytics beacon 的上报端点
+                'https://cloudflareinsights.com',
                 // version-badge.js 实时读仓库最新 commit 用（CSP 不放行会被浏览器拦掉）
                 'https://api.github.com',
                 'https://*.neon.tech',

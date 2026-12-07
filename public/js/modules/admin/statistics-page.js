@@ -831,74 +831,15 @@ function isChartAvailable() {
     return false;
 }
 
-function getLegendColor(label) {
-    if (window.ColorUtils && window.ColorUtils.getLegendColor) {
-        return window.ColorUtils.getLegendColor(label);
-    }
-    const map = {
-        '入户': '#4e73df', // Blue
-        '试教': '#1cc88a', // Green
-        '评审': '#36b9cc', // Cyan
-        '咨询': '#f6c23e', // Yellow
-        '线上辅导': '#e74a3b', // Red
-        'Default': '#858796'
-    };
-    return map[label] || map['Default'];
-}
-
-function convertUserStatsToStackData(statsList, limit = 5) {
-    if (!Array.isArray(statsList) || statsList.length === 0) {
-        return { labels: [], datasets: [] };
-    }
-
-    // Filter out 0 value records
-    const filteredStats = statsList.filter(item => {
-        if (!item.types || typeof item.types !== 'object') return false;
-        const total = Object.values(item.types).reduce((acc, count) => acc + (Number(count) || 0), 0);
-        return total > 0;
-    });
-
-    // 按ID升序排列
-    const sorted = filteredStats.sort((a, b) => Number(a.id || a.user_id || 0) - Number(b.id || b.user_id || 0)).slice(0, limit);
-
-    const labels = sorted.map(item => item.name);
-
-    // 收集所有类型
-    const allTypes = new Set();
-    sorted.forEach(person => {
-        if (person.types && typeof person.types === 'object') {
-            Object.keys(person.types).forEach(type => allTypes.add(type));
-        }
-    });
-
-    // 按出现频率排序类型
-    const typeCounts = {};
-    sorted.forEach(person => {
-        if (person.types && typeof person.types === 'object') {
-            Object.entries(person.types).forEach(([type, count]) => {
-                typeCounts[type] = (typeCounts[type] || 0) + count;
-            });
-        }
-    });
-    const sortedTypes = Array.from(allTypes).sort((a, b) => (typeCounts[b] || 0) - (typeCounts[a] || 0));
-
-    const datasets = sortedTypes.map(type => ({
-        label: type,
-        data: sorted.map(item => {
-            return (item.types && item.types[type]) || 0;
-        }),
-        backgroundColor: getLegendColor(type)
-    }));
-
-    return { labels, datasets };
-}
-
 // 外部调用点（index.js / ui-layout.js）走 window，保持原契约不变
 window.loadStatistics = loadStatistics;
 window.ensureStatisticsInitialized = ensureStatisticsInitialized;
 // toISODate 原本是 legacy-adapter 的全局（stats-plugins 等处按 window.toISODate 读它），
 // 随本模块一起迁到这里，契约不变。
 window.toISODate = toISODate;
+// stats-logic.js 的「按日期汇总」分支按 window.renderDailySummaryPanel 读它
+// （它自己也有一份实现，但本模块的版本带折算摘要，两处必须同一份）。
+window.renderDailySummaryPanel = renderDailySummaryPanel;
 
 export {
     loadStatistics,
