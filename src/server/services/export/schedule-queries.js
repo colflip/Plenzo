@@ -9,12 +9,13 @@ const logger = require('../../utils/logger.js');
 
 const db = require('../../db/db');
 const { EXPORT_LIMITS } = require('./export-constants');
+const { ExportError } = require('../../middleware/export-error-handler');
 const ExportUtils = require('../../utils/export-utils');
 const SchemaHelper = require('../../utils/schema-helper');
 const { formatDateTime } = require('../../utils/shared-utils');
-const { applyOwnerScope } = require('../../utils/admin-permissions');
+const { applyOwnerScope, filterObjectByLevel, getActorLevel } = require('../../utils/admin-permissions');
 // 「本行学生 pair 改属过」的 SQL 谓词唯一出口（与浏览页/报销视图同一口径）
-const { sqlStudentSwapped } = require('../course-session-service');
+const { sqlStudentSwapped, sqlSwappedJoin } = require('../course-session-service');
 
 class AdvancedExportService {
     constructor() {
@@ -63,7 +64,7 @@ class AdvancedExportService {
     /**
      * 导出教师信息
      */
-    async exportTeacherInfo() {
+    async exportTeacherInfo(actorLevel = 1) {
         const query = `
             SELECT
                 t.id,
@@ -91,21 +92,23 @@ class AdvancedExportService {
         // 验证数据量
         this.validateDataSize(rows.length);
 
-        // 数据转换
-        return rows.map(row => ({
+        // 数据转换；敏感字段（last_login / created_at 等）按操作者级别裁剪 ——
+        // FIELD_SENSITIVITY 把它们标为 sensitive，只有 L1 能看。
+        const level = getActorLevel({ permissionLevel: actorLevel });
+        return rows.map(row => filterObjectByLevel({
             ...row,
             completion_rate: row.total_schedules > 0
                 ? ((row.confirmed_schedules / row.total_schedules) * 100).toFixed(2) + '%'
                 : '0%',
             created_at: formatDateTime(row.created_at),
             last_login: formatDateTime(row.last_login)
-        }));
+        }, level));
     }
 
     /**
      * 导出学生信息
      */
-    async exportStudentInfo() {
+    async exportStudentInfo(actorLevel = 1) {
         const query = `
             SELECT
                 s.id,
@@ -133,15 +136,16 @@ class AdvancedExportService {
         // 验证数据量
         this.validateDataSize(rows.length);
 
-        // 数据转换
-        return rows.map(row => ({
+        // 数据转换；敏感字段按操作者级别裁剪（与教师信息同一口径）
+        const level = getActorLevel({ permissionLevel: actorLevel });
+        return rows.map(row => filterObjectByLevel({
             ...row,
             participation_rate: row.total_schedules > 0
                 ? ((row.confirmed_schedules / row.total_schedules) * 100).toFixed(2) + '%'
                 : '0%',
             created_at: formatDateTime(row.created_at),
             last_login: formatDateTime(row.last_login)
-        }));
+        }, level));
     }
 
 
@@ -191,6 +195,7 @@ SELECT
     -- course-session-service.sqlStudentSwapped；计划列置空判定在 schedule-calendar-core 用。
     ${sqlStudentSwapped('ca')} AS student_swapped
 FROM v_session_pairs ca
+            ${sqlSwappedJoin('ca')}
 LEFT JOIN teachers t ON ca.teacher_id = t.id
 LEFT JOIN students s ON ca.student_id = s.id
 LEFT JOIN schedule_types st ON ca.type_id = st.id
@@ -228,7 +233,7 @@ WHERE ${dateExpr}::date BETWEEN $1 AND $2
         // L3 操作员只能导出自己创建的数据，与费用页列表同口径
         query = applyOwnerScope(query, values, filters.actor, 'ca');
 
-        query += ` ORDER BY ${dateExpr} DESC, ca.start_time ASC`;
+        query += ` ORDER BY ${dateExpr} DESC, ca.start_time ASC LIMIT ${this.MAX_RECORDS + 1}`;
 
         const queryStartTime = Date.now();
         const result = await db.query(query, values);
@@ -236,7 +241,7 @@ WHERE ${dateExpr}::date BETWEEN $1 AND $2
 
         logger.log(`[Performance] queryTeacherSchedule - 查询耗时: ${queryTime}ms, 记录数: ${result.rows?.length || 0}`);
 
-        return result.rows || [];
+        return this._assertWithinLimit(result.rows, 'queryTeacherSchedule');
     }
 
     /**
@@ -275,6 +280,7 @@ SELECT
     -- 学生 pair 改属标志：口径唯一源在 course-session-service.sqlStudentSwapped
     ${sqlStudentSwapped('ca')} AS student_swapped
 FROM v_session_pairs ca
+            ${sqlSwappedJoin('ca')}
 LEFT JOIN students s ON ca.student_id = s.id
 LEFT JOIN teachers t ON ca.teacher_id = t.id
 LEFT JOIN schedule_types st ON ca.type_id = st.id
@@ -305,7 +311,7 @@ WHERE ${dateExpr}::date BETWEEN $1 AND $2
         // L3 操作员只能导出自己创建的数据，与费用页列表同口径
         query = applyOwnerScope(query, values, filters.actor, 'ca');
 
-        query += ` ORDER BY ${dateExpr} DESC, ca.start_time ASC`;
+        query += ` ORDER BY ${dateExpr} DESC, ca.start_time ASC LIMIT ${this.MAX_RECORDS + 1}`;
 
         const queryStartTime = Date.now();
         const result = await db.query(query, values);
@@ -313,7 +319,24 @@ WHERE ${dateExpr}::date BETWEEN $1 AND $2
 
         logger.log(`[Performance] queryStudentSchedule - 查询耗时: ${queryTime}ms, 记录数: ${result.rows?.length || 0}`);
 
-        return result.rows || [];
+        return this._assertWithinLimit(result.rows, 'queryStudentSchedule');
+    }
+
+    /**
+     * SQL 层已 LIMIT MAX+1：多出的那条只用来区分「刚好到上限」与「超限」。
+     * 超限在这里就抛，而不是让 20001 行继续流进 sheet-builder 才被拒。
+     */
+    _assertWithinLimit(rows, label) {
+        const list = rows || [];
+        if (list.length > this.MAX_RECORDS) {
+            logger.warn(`[export] ${label} 超过 ${this.MAX_RECORDS} 行上限（数据库层已截断），拒绝生成`);
+            throw new ExportError(
+                `导出记录数量超过限制（最大${this.MAX_RECORDS}条），请缩小日期范围`,
+                400,
+                'EXPORT_LIMIT_EXCEEDED'
+            );
+        }
+        return list;
     }
 
 }

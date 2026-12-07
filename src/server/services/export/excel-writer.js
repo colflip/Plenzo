@@ -12,6 +12,7 @@ const path = require('path');
 const logger = require('../../utils/logger.js');
 const { RICH_TEXT_COLORS, EXPORT_FONTS } = require('./export-constants');
 const RichTextFormatter = require('./rich-text-formatter');
+const TypeConversion = require('../../domain/type-conversion');
 
 // ============================================================
 // 预定义样式常量 — 避免在循环中重复创建对象
@@ -278,18 +279,64 @@ class ExcelWriter {
     }
 
     /**
-     * 样式对象内联去重：按结构相等（JSON）将相同样式的单元格
-     * 指向同一 style 对象引用，命中 ExcelJS 的样式 WeakMap 缓存，
-     * 大幅减少写入阶段的 XML 序列化开销。不改变任何单元格的最终样式。
+     * 样式对象内联去重：按结构相等把相同样式的单元格指向同一 style 对象引用，
+     * 命中 ExcelJS 的样式 WeakMap 缓存，大幅减少写入阶段的 XML 序列化开销。
+     * 不改变任何单元格的最终样式。
+     *
+     * 键用「拼接顶层字段 + 各子对象展开」而不是 JSON.stringify(style)：
+     * 真实导出可达 ~180 万格，整对象序列化实测 1662ms，是写入阶段最热的 CPU 项。
+     * 只覆盖 ExcelJS 实际用到的样式字段（font/fill/border/alignment/numFmt/protection）；
+     * 未列出的键不影响命中去重（仍按对象引用复用），也不会把不同样式误判为相同。
      * @param {Worksheet} worksheet - ExcelJS worksheet 对象
      */
     internCellStyles(worksheet) {
         const cache = new Map();
+        // 子对象 key 按「对象身份」缓存：font / border / alignment 绝大多数是共享常量
+        // （STYLE_FONT / STYLE_BORDER / STYLE_ALIGN_*），同一份只拼一次字符串。
+        const fontKeyCache = new WeakMap();
+        const borderKeyCache = new WeakMap();
+        const alignKeyCache = new WeakMap();
+        const fillKeyCache = new WeakMap();
+
+        const computeBorderKey = (b) => ['top', 'left', 'bottom', 'right', 'diagonal'].map((side) => {
+            const s = b[side];
+            if (!s) return '';
+            const color = s.color && (s.color.argb || s.color.theme || (s.color.rgb != null ? s.color.rgb : ''));
+            return `${s.style || ''}:${color == null ? '' : color}`;
+        }).join('|');
+        const computeFontKey = (f) => [
+            f.name || '', f.size || '', f.bold ? 1 : 0, f.italic ? 1 : 0,
+            f.underline ? 1 : 0, f.strike ? 1 : 0,
+            (f.color && (f.color.argb || f.color.rgb)) || ''
+        ].join('\u0001');
+        const computeAlignKey = (a) => [a.vertical || '', a.horizontal || '', a.wrapText ? 1 : 0].join('\u0001');
+        const computeFillKey = (fill) => [
+            fill.type || '',
+            (fill.fgColor && (fill.fgColor.argb || fill.fgColor.rgb)) || '',
+            (fill.bgColor && (fill.bgColor.argb || fill.bgColor.rgb)) || ''
+        ].join('\u0001');
+
+        const memo = (weak, obj, compute) => {
+            if (obj === null || typeof obj !== 'object') return '';
+            const hit = weak.get(obj);
+            if (hit !== undefined) return hit;
+            const v = compute(obj);
+            weak.set(obj, v);
+            return v;
+        };
+
         worksheet.eachRow({ includeEmpty: false }, (row) => {
             row.eachCell({ includeEmpty: false }, (cell) => {
                 const style = cell.style;
                 if (!style) return;
-                const key = JSON.stringify(style);
+                const key = [
+                    memo(fontKeyCache, style.font, computeFontKey),
+                    memo(fillKeyCache, style.fill, computeFillKey),
+                    memo(borderKeyCache, style.border, computeBorderKey),
+                    memo(alignKeyCache, style.alignment, computeAlignKey),
+                    style.numFmt === undefined ? '' : String(style.numFmt),
+                    style.protection ? JSON.stringify(style.protection) : ''
+                ].join('\u0002');
                 const shared = cache.get(key);
                 if (shared) {
                     cell.style = shared;
@@ -587,18 +634,20 @@ class ExcelWriter {
      * 原始记录表：复用第1工作表的颜色/斜体/周末背景
      */
     applyRawRecordStyles(excelRow, visibleKeys, rowData) {
-        const typeName = (rowData._type_name || '').replace(/（线上）/g, '');
-        const isRedType = typeName.includes('评审') || typeName.includes('咨询');
-        const isBlueType = typeName.includes('集体活动');
+        // _type_name 在生产里是英文 slug（row.type_name，如 review_online），中文 description
+        // 只在没有 slug 时才回退到它。所以颜色不能拿中文 includes('评审') 去判 —— 英文 slug
+        // 永远判不中，整张原始记录表会全黑。颜色口径统一走 TypeConversion.getColorKind
+        // （与第1工作表富文本、视图卡片同源，中文/英文/线上变体都能吃）。
+        const colorKind = TypeConversion.getColorKind(rowData._type_name || '');
         const isCancelled = rowData._status === 'cancelled';
         const isModified = rowData._status === 'modified_away';
         const isWeekend = rowData._isWeekend;
 
         // 确定字体颜色
         let fontColor;
-        if (isRedType) {
+        if (colorKind === TypeConversion.COLOR_KINDS.RED) {
             fontColor = (isCancelled || isModified) ? RICH_TEXT_COLORS.RED_LIGHT : RICH_TEXT_COLORS.RED;
-        } else if (isBlueType) {
+        } else if (colorKind === TypeConversion.COLOR_KINDS.BLUE) {
             fontColor = (isCancelled || isModified) ? RICH_TEXT_COLORS.BLUE_LIGHT : RICH_TEXT_COLORS.BLUE;
         } else {
             fontColor = (isCancelled || isModified) ? RICH_TEXT_COLORS.BLACK_LIGHT : RICH_TEXT_COLORS.BLACK;

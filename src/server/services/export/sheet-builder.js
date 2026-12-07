@@ -224,22 +224,15 @@ class UnifiedExportService {
         // 还会让周汇总/报销状态被批次切断、单多学生判定跨批漂移。
         const dailyRows = CalendarGenerator.generateDailyScheduleSheet(rawData, options);
 
-        // 2. 教师授课汇总 - 分批聚合后合并
-        const teacherStatsArray = [];
-        for (const batch of batches) {
-            const batchStats = StatsAggregator.aggregateTeacherStats(batch, options);
-            teacherStatsArray.push(...batchStats);
-        }
-        const mergedTeacherStats = this._mergeTeacherStats(teacherStatsArray);
+        // 2. 教师授课汇总 —— 一次全量聚合。
+        // 聚合是「逐行累加到 Map」，与批次边界无关（用例见 export-aggregation-equivalence.test.js：
+        // 分批合并的结果与全量一次逐列相同）。原先按批聚合再合并是纯绕路：
+        // 20 批 = 20 次 Map 创建 + 20 次数组拼接 + 一次合并扫描。
+        const mergedTeacherStats = StatsAggregator.aggregateTeacherStats(rawData, options);
         const teacherSummary = this._generateTeacherSummaryFromStats(mergedTeacherStats, options);
 
-        // 3. 学生上课汇总 - 分批聚合后合并
-        const studentStatsArray = [];
-        for (const batch of batches) {
-            const batchStats = StatsAggregator.aggregateStudentStats(batch, options);
-            studentStatsArray.push(...batchStats);
-        }
-        const mergedStudentStats = this._mergeStudentStats(studentStatsArray);
+        // 3. 学生上课汇总 —— 同理，全量一次
+        const mergedStudentStats = StatsAggregator.aggregateStudentStats(rawData, options);
         const studentSummary = this._generateStudentSummaryFromStats(mergedStudentStats, options);
 
         // 4-6. 其他工作表（统计和原始记录）
