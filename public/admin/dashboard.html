@@ -18,9 +18,7 @@
     <link rel="stylesheet" href="/css/modules/admin-desktop.css">
     <link rel="stylesheet" href="/css/modules/schedule-mobile-view.css">
     <link rel="stylesheet" href="/css/modules/admin-ai-models.css">
-    <link rel="stylesheet" href="/css/modules/dashboard-mobile-fix.css">
     <link rel="stylesheet" href="/css/modules/ai-assistant.css">
-    <link rel="stylesheet" href="/css/modules/dashboard-dark.css">
     <style>
         /* 全局样式 */
         :root {
@@ -1612,6 +1610,7 @@
         <script src="/js/utils/load-chart.js"></script>
         <!-- html2canvas: 优先本地文件，失败时自动回退到 CDN -->
         <script src="/js/utils/load-html2canvas.js"></script>
+        <script src="/js/utils/poll-guard.js"></script>
         <!-- 课程类型折算唯一实现：stats-plugins / export-manager / stats-logic 都依赖它，必须最先加载 -->
         <script src="/js/utils/type-conversion.js"></script>
         <script src="/js/modules/admin/stats-plugins.js"></script>
@@ -1633,6 +1632,9 @@
         <script src="/js/components/weekly-view-export.js"></script>
         <script src="/js/core/action-delegate.js"></script>
         <script type="module" src="/js/modules/admin/stats-logic.js"></script>
+        <!-- 统计页编排（从 legacy-adapter.js 迁出的 ESM）：必须早于 legacy-adapter.js，
+             后者用 window.toISODate / window.loadStatistics。 -->
+        <script type="module" src="/js/modules/admin/statistics-page.js"></script>
         <script type="module" src="/js/modules/admin/user-logic.js"></script>
         <script type="module" src="/js/modules/admin/schedule-logic.js"></script>
         <script type="module" src="/js/modules/admin/teacher-availability.js"></script>

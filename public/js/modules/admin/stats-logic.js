@@ -1,6 +1,7 @@
 // Extracted Statistics Logic
 // This file contains functions for rendering various statistics charts using Chart.js.
 import { showTableLoading, hideTableLoading } from './ui-helper.js';
+import { isChartAvailable } from '../shared/stats-view-utils.js';
 
 // 课程统计口径：已取消 / 已调整不计（业务裁定）。费用侧相反 —— 课取消了仍要报销，
 // 见 schedule-calendar-core.js 的 calculateFees；分界用例 src/server/__tests__/services/export/status-scope-split.test.js
@@ -424,6 +425,36 @@ export function buildStudentTypeStack(schedules, students = []) {
 // 统一图例颜色映射（按名称一致）
 // 统一图例颜色映射（按名称一致）
 // Now delegated to ScheduleTypesStore to ensure consistency with dynamic types
+/**
+ * 周视图数据存储的守卫（window.WeeklyDataStore 由 schedule-manager.js 挂载）。
+ * 本地化说明（从 legacy-adapter 迁入）：这两个函数原来住在经典脚本里，
+ * 靠「后加载覆盖全局」生效；现在由本模块直接持有，不再依赖脚本加载顺序。
+ */
+function requireWeeklyDataStore() {
+    const store = window.WeeklyDataStore;
+    if (!store) throw new Error('排课数据模块未加载');
+    return store;
+}
+
+function buildDatesRange(startDate, endDate) {
+    const s = new Date(startDate);
+    const e = new Date(endDate);
+    s.setHours(0, 0, 0, 0);
+    e.setHours(0, 0, 0, 0);
+    const days = [];
+    for (let d = new Date(s); d <= e; d.setDate(d.getDate() + 1)) {
+        days.push(new Date(d));
+    }
+    return days.length ? days : [new Date()];
+}
+
+async function fetchSchedulesRange(startDate, endDate, status, type, teacherId = '', opts = {}) {
+    const force = !!opts.force;
+    const store = requireWeeklyDataStore();
+    if (typeof store.getSchedules !== 'function') throw new Error('排课数据加载器不可用');
+    return store.getSchedules(startDate, endDate, status, type, teacherId, force);
+}
+
 export function getLegendColor(name) {
     if (window.ColorUtils && window.ColorUtils.getLegendColor) {
         return window.ColorUtils.getLegendColor(name);

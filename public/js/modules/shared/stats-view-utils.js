@@ -37,6 +37,23 @@ export function setupDateRangePickers() {
  *
  * 与 admin/legacy-adapter.js 的同名实现共用 window.__chartReadyPromise，避免重复下载。
  */
+/**
+ * Chart.js 是否已就绪（同步检查）。
+ *
+ * 与 ensureChartReady 配对：后者是 await 版（渲染前用），本函数是「现在能不能画」的
+ * 同步判断（渲染函数里的守卫用）。Chart.js 未加载时会顺带触发一次加载器，
+ * 但**不等待** —— 等待交给调用方的 ensureChartReady()。
+ */
+export function isChartAvailable() {
+    if (typeof window.Chart !== 'undefined') return true;
+    if (typeof window.loadChart === 'function') {
+        window.loadChart().catch((error) => {
+            console.error('[statistics] Chart.js 加载失败:', error);
+        });
+    }
+    return false;
+}
+
 export function ensureChartReady() {
     if (typeof window.Chart !== 'undefined') return Promise.resolve();
     if (typeof window.loadChart !== 'function') {
