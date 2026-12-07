@@ -553,8 +553,6 @@
     margin: 4px 0 8px;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
-
-.ai-ep-models { display: flex; flex-wrap: wrap; gap: 6px; }
 .ai-ep-model {
     font-size: var(--fs-200);
     padding: 1px 6px;
