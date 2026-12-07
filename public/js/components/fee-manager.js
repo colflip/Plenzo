@@ -39,7 +39,11 @@
         if (!d) return '';
         const date = d instanceof Date ? d : new Date(d);
         if (Number.isNaN(date.getTime())) return '';
-        return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+        // 统一按北京日历（与后端窗口一致）：费用页默认区间不能随浏览器时区差一天
+        return new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'Asia/Shanghai',
+            year: 'numeric', month: '2-digit', day: '2-digit'
+        }).format(date);
     }
     function todayISO() { return toISODate(new Date()); }
     function startOfWeek(d) {
@@ -554,72 +558,64 @@
     // 列宽基准仍由【明细行】决定（colgroup 已设基础宽度），汇总行长文本只被动省略，不撑宽列。
     // 所有被省略/裁切的汇总单元格统一由 applySummaryTitles() 悬浮显示全量信息。
 
-    // 自适应单元格（列索引 1~5）：字号收缩 → 单行 → 双行截断
-    function fitAdaptiveCell(td, idx) {
-        // 全站字号下限已统一为 14px（PC 端），这里不再向下收缩字号，
-        // 直接进入单行 → 双行截断的降级路径，靠 -webkit-line-clamp 控制高度。
+    // 自适应单元格（列索引 1~5）：字号固定 14px，单行放不下则双行截断。
+    //
+    // 为什么不逐格判定：原实现对每格「写单行样式 → 读 scrollWidth → 不放得下再写双行」，
+    // 每次读都触发一次强制重排，一屏 30 学生 × 5 列 ≈ 150 次。
+    // 现在分两阶段：先把整列都设成单行样式，再统一读一遍 scrollWidth，
+    // 最后只对放不下的那些写双行样式。读取次数从「每格一次」降到「整列一次」。
+    function fitAdaptiveCells(cells) {
+        if (!cells || cells.length === 0) return;
         const BASE = 14;
-        const MIN = 14;
-        if (td._fmOrig === undefined) td._fmOrig = td.innerHTML;
-        else td.innerHTML = td._fmOrig;   // resize 重排时从原始内容重新判定
 
-        const setFont = (s) => {
-            td.style.fontSize = s + 'px';
-            td.querySelectorAll('*').forEach(el => { el.style.fontSize = s + 'px'; });
-        };
-        const clamp = td.querySelector('.fm-cell-clamp');
-
-        // 日期时间列（idx=1）与地点列：单行优先，放不下再缩字号（最小 13px），
-        // 仍放不下才双行截断。列宽由明细行决定，汇总区间 MM-DD~MM-DD 短于明细日期，单行可放下。
-        // 老师列（idx=2）：单行放下则 14px 单行；放不下直接双行截断（14px + 省略），不缩字号。
-
-        // 阶段 1：单行，字号逐步压缩到下限
-        const oneLine = () => {
+        // 阶段一：全部写成单行 + 固定字号
+        const clamps = cells.map(td => {
+            if (td._fmOrig === undefined) td._fmOrig = td.innerHTML;
+            else td.innerHTML = td._fmOrig;   // resize 重排时从原始内容重新判定
             td.style.whiteSpace = 'nowrap';
             td.style.overflow = 'hidden';
             td.style.textOverflow = '';
+            td.style.fontSize = BASE + 'px';
+            td.querySelectorAll('*').forEach(el => { el.style.fontSize = BASE + 'px'; });
+            const clamp = td.querySelector('.fm-cell-clamp');
             if (clamp) {
                 clamp.style.display = 'inline';
                 clamp.style.webkitLineClamp = 'unset';
                 clamp.style.whiteSpace = 'nowrap';
                 clamp.style.overflow = 'visible';
             }
-        };
-        oneLine();
-        let size = BASE;
-        setFont(size);
-        while (size > MIN && td.scrollWidth > td.clientWidth + 1) { size--; setFont(size); }
-        if (td.scrollWidth <= td.clientWidth + 1) return; // 单行放下
+            return clamp;
+        });
 
-        // 阶段 2：双行截断（最多 2 行 + 省略），不进跑马灯
-        if (clamp) {
-            clamp.style.display = '';
-            clamp.style.webkitLineClamp = '2';
-            clamp.style.whiteSpace = 'normal';
-            clamp.style.overflow = 'hidden';
-        }
-        td.style.whiteSpace = 'normal';
-        td.style.overflow = 'hidden';
-        setFont(MIN);
+        // 阶段二：统一读一次布局（此时样式已全部写完，读不会互相打断）
+        const overflow = cells.map(td => td.scrollWidth > td.clientWidth + 1);
+
+        // 阶段三：只对放不下的那些写双行截断样式
+        cells.forEach((td, i) => {
+            if (!overflow[i]) return;
+            const clamp = clamps[i];
+            if (clamp) {
+                clamp.style.display = '';
+                clamp.style.webkitLineClamp = '2';
+                clamp.style.whiteSpace = 'normal';
+                clamp.style.overflow = 'hidden';
+            }
+            td.style.whiteSpace = 'normal';
+            td.style.overflow = 'hidden';
+        });
     }
 
     // 汇总行「排课及状态」双行（类型一行 + 状态一行）
     function fitMergedCell(td) {
         // 原先字号从 14px 递减到 12px 以塞进固定 60px 行高。PC 端字号下限已统一为 14px，
         // 这里改为固定 14px：行高不够时由 dashboard.css 的 -webkit-line-clamp 截断，
-        // 而不是把中文缩到 12px 以下。
-        const MIN = 14;
+        // 而不是把中文缩到 12px 以下。同理不再读 scrollHeight（那是每格一次强制重排）。
         const lines = td.querySelectorAll('.fm-ms-line');
-        const setFont = (s) => {
-            td.style.fontSize = s + 'px';
-            lines.forEach(l => {
-                l.style.fontSize = s + 'px';
-                l.querySelectorAll('*').forEach(el => { el.style.fontSize = s + 'px'; });
-            });
-        };
-        let size = 14;
-        setFont(size);
-        while (size > MIN && td.scrollHeight > td.clientHeight + 1) { size--; setFont(size); }
+        td.style.fontSize = '14px';
+        lines.forEach(l => {
+            l.style.fontSize = '14px';
+            l.querySelectorAll('*').forEach(el => { el.style.fontSize = '14px'; });
+        });
     }
 
     // 汇总行「费用状态」列：不做字号自适应——任何情况下强制「最多两行 + 省略」，
@@ -662,7 +658,7 @@
                 return;
             }
             if (ADAPTIVE.has(idx)) {
-                cells.forEach(td => fitAdaptiveCell(td, idx));
+                fitAdaptiveCells(cells);
                 return;
             }
             // 其余列（学生 / 交通 / 其他 / 总计）：原先按列统一压缩到最小 12px。

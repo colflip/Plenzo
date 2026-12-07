@@ -241,8 +241,14 @@ async function captureWrapperToClipboard(wrapper, toastId, successMsg) {
     }
 }
 
-function requireHtml2canvas() {
+async function requireHtml2canvas() {
     if (window.html2canvas) return true;
+    // html2canvas 已改为真懒加载（不再随页面自动拉取），截图前先按需取回。
+    if (typeof window.loadHtml2canvas === 'function') {
+        try {
+            if (await window.loadHtml2canvas()) return true;
+        } catch (_) { /* 落到下面的提示 */ }
+    }
     if (window.apiUtils) window.apiUtils.showToast('组件未加载 (html2canvas missing)', 'error');
     return false;
 }
@@ -255,7 +261,7 @@ export async function captureStudentRowToClipboard(student, originalTr, {
     headerSelector = '#weeklyHeader',
     bodySelector = '#weeklyBody'
 } = {}) {
-    if (!requireHtml2canvas()) return;
+    if (!await requireHtml2canvas()) return;
 
     const toastId = window.apiUtils ? window.apiUtils.showToast('正在生成图片...', 'info', 0) : null;
 
@@ -325,7 +331,7 @@ export async function captureStudentRowWithPicker({
     noScheduleToast = '本周没有排课',
     captureRow = null
 } = {}) {
-    if (!requireHtml2canvas()) return;
+    if (!await requireHtml2canvas()) return;
 
     const tbody = document.querySelector(bodySelector);
     if (!tbody || !document.querySelector(`${headerSelector} tr`)) {
@@ -376,7 +382,7 @@ export async function captureWeekTableToClipboard({
     bodySelector = '#weeklyBody',
     label = '本周课表'
 } = {}) {
-    if (!requireHtml2canvas()) return;
+    if (!await requireHtml2canvas()) return;
 
     const tbody = document.querySelector(bodySelector);
     const originalHeaderTr = document.querySelector(`${headerSelector} tr`);
@@ -435,7 +441,7 @@ export async function captureMobileScheduleView({
     scopeId = 'schedules',
     label = '本周课表'
 } = {}) {
-    if (!requireHtml2canvas()) return;
+    if (!await requireHtml2canvas()) return;
 
     const mobileRoot = document.getElementById(rootId);
     if (!mobileRoot || !mobileRoot.offsetParent) {
@@ -507,7 +513,7 @@ export async function captureWeekMobileViewToClipboard({
     scopeId = 'schedules',
     width = 390
 } = {}) {
-    if (!requireHtml2canvas()) return;
+    if (!await requireHtml2canvas()) return;
     if (!Array.isArray(weekDates) || weekDates.length === 0) {
         if (window.apiUtils) window.apiUtils.showToast('暂无可导出的周课表', 'warning');
         return;

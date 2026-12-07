@@ -80,8 +80,17 @@
     };
 
     // ---- 依赖等待 -------------------------------------------------------
+    // html2canvas 是懒加载的（load-html2canvas.js 不再随页面自动拉取），
+    // 所以在轮询依赖之前先显式触发它的加载。
+    async function ensureHtml2canvas() {
+        if (window.html2canvas) return true;
+        if (typeof window.loadHtml2canvas !== 'function') return false;
+        try { return await window.loadHtml2canvas(); } catch (_) { return false; }
+    }
+
     async function waitForDependencies(maxWaitMs) {
         maxWaitMs = maxWaitMs || 10000;
+        await ensureHtml2canvas();
         const start = Date.now();
         while (Date.now() - start < maxWaitMs) {
             if (

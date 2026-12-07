@@ -11,7 +11,8 @@ import * as UILayout from './ui-layout.js';
 import * as ScheduleUtils from './schedule-utils.js';
 import * as HolidayManager from './holiday-manager.js';
 import * as FeedbackManager from './feedback-manager.js';
-import * as aiAssistant from '../shared/ai-assistant-redesign.js';
+// 触发器轻量、首屏加载；面板本体（~90KB）在用户点开时才动态 import
+import * as aiAssistant from '../shared/ai-assistant-trigger.js';
 import { refreshVisibleSection } from '../shared/view-utils.js';
 
 // Expose modules globally

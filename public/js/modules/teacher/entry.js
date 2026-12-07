@@ -24,7 +24,8 @@ import {
     updateUserName,
     createDashboardController,
 } from '../shared/dashboard-kit.js';
-import * as aiAssistant from '../shared/ai-assistant-redesign.js';
+// 触发器轻量、首屏加载；面板本体（~90KB）在用户点开时才动态 import
+import * as aiAssistant from '../shared/ai-assistant-trigger.js';
 import { refreshVisibleSection } from '../shared/view-utils.js';
 
 let controller = null;

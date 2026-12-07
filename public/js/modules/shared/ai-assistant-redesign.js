@@ -60,6 +60,8 @@ const state = {
     messagesEl: null,
     inputEl: null,
     sendBtnEl: null,
+    // 悬浮触发按钮由 ai-assistant-trigger.js 创建（首屏就位，面板懒加载）。
+    // 这里按 id 取回，不共享模块作用域；取不到时留 null，面板仍可正常打开。
     floatBtnEl: null,
     stopBtnEl: null,
     messages: [],
@@ -2415,6 +2417,11 @@ function updateImageButtonVisibility() {
 export function open(role) {
     if (role) state.userRole = role;
 
+    // 首次打开时把触发按钮接上（面板模块是懒加载的，按钮由 ai-assistant-trigger.js 创建）
+    if (!state.floatBtnEl) {
+        state.floatBtnEl = document.getElementById('ai-assistant-trigger');
+    }
+
     // 如果之前被完全关闭，恢复显示
     if (state.isHidden) {
         state.isHidden = false;
@@ -2497,133 +2504,3 @@ export function toggle(role) {
         open(role);
     }
 }
-
-/**
- * 初始化：创建右下角悬浮按钮
- */
-export function init(opts = {}) {
-    state.userRole = opts.role || 'admin';
-
-    if (document.getElementById('ai-assistant-trigger')) return;
-
-    const btn = document.createElement('button');
-    btn.id = 'ai-assistant-trigger';
-    btn.className = 'ai-float-btn';
-    btn.title = ASSISTANT_NAME;
-    btn.innerHTML = LOGO_SVG;
-    btn.addEventListener('click', () => toggle(state.userRole));
-
-    state.floatBtnEl = btn;
-
-    refreshStatus().then(available => {
-        if (!available) btn.classList.add('offline');
-    });
-
-    document.body.appendChild(btn);
-
-    // 恢复上次拖拽后的位置（右上角锚定值）
-    restoreFloatBtnPos(btn);
-
-    // 图标拖拽：按住鼠标左键移动图标（右上角锚定），松开后持久化位置
-    setupFloatBtnDrag(btn);
-
-}
-
-/** 从 localStorage 恢复拖拽后的位置；无记录或已越界则保持默认（right/bottom）位置 */
-function restoreFloatBtnPos(btn) {
-    let saved = null;
-    try {
-        saved = JSON.parse(localStorage.getItem(AI_FLOAT_POS_KEY) || 'null');
-    } catch (_) { saved = null; }
-    if (!saved || typeof saved.left !== 'number' || typeof saved.top !== 'number') return;
-
-    const margin = 8;
-    const left = Math.min(Math.max(saved.left, margin), window.innerWidth - btn.offsetWidth - margin);
-    const top = Math.min(Math.max(saved.top, margin), window.innerHeight - btn.offsetHeight - margin);
-    btn.style.left = `${left}px`;
-    btn.style.top = `${top}px`;
-    btn.style.right = 'auto';
-    btn.style.bottom = 'auto';
-    state.floatBtnPos = { left, top };
-}
-
-/**
- * AI 悬浮图标的鼠标拖拽
- *
- * - 按下左键开始拖拽，移动时把图标位置改为 left/top（右上角锚定），
- *   拖拽结束把位置存 localStorage（AI_FLOAT_POS_KEY），下次 init 恢复。
- * - 只在「纯点击」（按下到松开位移 < 5px）时触发 toggle 打开面板，
- *   拖拽不误触打开。
- * - 位置限制在视口内（留 8px 边距），保证图标永远可见可点。
- */
-const AI_FLOAT_POS_KEY = 'ai-float-btn-pos';
-const DRAG_THRESHOLD = 5;
-
-function setupFloatBtnDrag(btn) {
-    let startX = 0, startY = 0, moved = false, dragging = false, pointerId = null;
-
-    // Pointer Events 统一鼠标与触屏：touch-action:none 已在 CSS 声明
-    btn.addEventListener('pointerdown', (e) => {
-        if (e.pointerType === 'mouse' && e.button !== 0) return; // 仅左键
-        e.preventDefault(); // 防止拖拽选中文案/图片，也阻止触屏的合成 click 滚动
-        const pos = btn.getBoundingClientRect();
-        startX = e.clientX - pos.left;
-        startY = e.clientY - pos.top;
-        moved = false;
-        dragging = true;
-        pointerId = e.pointerId;
-        state.floatBtnDragging = true;
-        btn.classList.add('dragging');
-        document.addEventListener('pointermove', onMove);
-        document.addEventListener('pointerup', onUp);
-        document.addEventListener('pointercancel', onUp);
-    });
-
-    function onMove(e) {
-        if (!dragging || e.pointerId !== pointerId) return;
-        const dx = e.clientX - startX;
-        const dy = e.clientY - startY;
-        if (!moved && Math.hypot(dx, dy) < DRAG_THRESHOLD) {
-            // 尚未超过阈值，还属于「点击」
-            return;
-        }
-        if (!moved) {
-            moved = true; // 超过阈值 → 进入拖拽模式，点击不再触发 toggle
-            try { btn.setPointerCapture(pointerId); } catch (_) { /* 忽略 */ }
-        }
-
-        const vw = window.innerWidth;
-        const vh = window.innerHeight;
-        const margin = 8;
-        let left = e.clientX - startX;
-        let top = e.clientY - startY;
-        left = Math.min(Math.max(left, margin), vw - btn.offsetWidth - margin);
-        top = Math.min(Math.max(top, margin), vh - btn.offsetHeight - margin);
-        btn.style.left = `${left}px`;
-        btn.style.top = `${top}px`;
-        btn.style.right = 'auto';
-        btn.style.bottom = 'auto';
-    }
-
-    function onUp(e) {
-        if (!dragging || e.pointerId !== pointerId) return;
-        dragging = false;
-        pointerId = null;
-        state.floatBtnDragging = false;
-        btn.classList.remove('dragging');
-        document.removeEventListener('pointermove', onMove);
-        document.removeEventListener('pointerup', onUp);
-        document.removeEventListener('pointercancel', onUp);
-        if (moved) {
-            // 拖拽结束：持久化位置；同时阻止这次 pointerdown 之后的 click 打开面板
-            e.preventDefault();
-            e.stopPropagation();
-            const rect = btn.getBoundingClientRect();
-            state.floatBtnPos = { left: rect.left, top: rect.top };
-            try {
-                localStorage.setItem(AI_FLOAT_POS_KEY, JSON.stringify(state.floatBtnPos));
-            } catch (_) { /* 存储不可用则忽略 */ }
-        }
-    }
-}
-

@@ -67,10 +67,11 @@ function toISODate(date) {
     if (!date) return '';
     const d = new Date(date);
     if (Number.isNaN(d.getTime())) return '';
-    const year = d.getFullYear();
-    const month = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
+    // 统一按北京日历（与后端窗口、teacher/student 端一致），不随浏览器时区漂移
+    return new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Shanghai',
+        year: 'numeric', month: '2-digit', day: '2-digit'
+    }).format(d);
 }
 
 function sanitizeTimeString(t) {
@@ -881,45 +882,13 @@ function renderWeeklyBody(students, schedules, weekDates) {
         nameTd.tabIndex = 0;
         nameTd.setAttribute('role', 'button');
         nameTd.setAttribute('aria-label', `复制 ${student.name} 的周课表图片`);
-        const runCapture = (e) => {
-            e.stopPropagation();
-            // 双击/长按学生姓名：直接导出「该学生 + 移动端视图」，不弹窗、不让用户再选
-            exportStudentMobileView({ id: student.id, name: student.name });
-        };
-        nameTd.addEventListener('dblclick', runCapture);
-        nameTd.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
-                e.preventDefault();
-                runCapture(e);
-            }
-        });
-
-        // 触屏没有 dblclick：长按 500ms 等价于双击。
-        // 短按（<500ms）不触发，保留行点击/选中行为；手指移动视为滚动，取消长按。
-        let longPressTimer = null;
-        let longPressFired = false;
-        const clearLongPress = () => {
-            if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null; }
-        };
-        nameTd.addEventListener('touchstart', (e) => {
-            longPressFired = false;
-            clearLongPress();
-            longPressTimer = setTimeout(() => {
-                longPressFired = true;
-                longPressTimer = null;
-                runCapture(e);
-            }, 500);
-        }, { passive: true });
-        nameTd.addEventListener('touchmove', clearLongPress, { passive: true });
-        nameTd.addEventListener('touchend', () => {
-            clearLongPress();
-            // 长按已触发时，紧随其后的 click 要吞掉，否则会连带触发行的点击逻辑
-            if (longPressFired) {
-                longPressFired = false;
-                nameTd.addEventListener('click', (ev) => { ev.stopPropagation(); ev.preventDefault(); }, { capture: true, once: true });
-            }
-        }, { passive: true });
-        nameTd.addEventListener('touchcancel', clearLongPress, { passive: true });
+        // 监听器统一挂在 tbody 上做事件委托（见 bindWeeklyGridDelegation）：
+        // 姓名格只负责标出「这是学生姓名格」并带上学生 id，其余由委托层解析。
+        nameTd.dataset.studentNameCell = '1';
+        nameTd.dataset.studentId = student.id;
+        nameTd.dataset.studentName = student.name;
+        nameTd.dataset.studentStatus = student.status;
+        nameTd.dataset.visitLocation = student.visit_location == null ? '' : student.visit_location;
 
         tr.appendChild(nameTd);
 
@@ -927,6 +896,10 @@ function renderWeeklyBody(students, schedules, weekDates) {
             const td = document.createElement('td');
             td.className = 'schedule-cell';
             td.dataset.date = dateKey;
+            td.dataset.studentId = student.id;
+            td.dataset.studentName = student.name;
+            td.dataset.studentStatus = student.status;
+            td.dataset.visitLocation = student.visit_location == null ? '' : student.visit_location;
 
             const items = cellIndex.get(`${student.id}|${dateKey}`) || [];
             if (items.length === 0) {
@@ -934,20 +907,109 @@ function renderWeeklyBody(students, schedules, weekDates) {
             } else {
                 renderGroupedMergedSlots(td, items, student, dateKey);
             }
-            td.addEventListener('click', (e) => {
-                if (student.status == 0 || student.status == -1) {
-                    if (window.apiUtils) window.apiUtils.showToast('该学生状态异常，无法排课', 'warning');
-                    return;
-                }
-                openCellEditor({ id: student.id, name: student.name, visit_location: student.visit_location }, dateKey);
-            });
             tr.appendChild(td);
         });
         fragment.appendChild(tr);
     });
 
     tbody.appendChild(fragment);
+    bindWeeklyGridDelegation(tbody);
     bindWeekViewExportButton();
+}
+
+/**
+ * 周视图网格的事件委托：交互全部挂在 tbody 上，格子里不留监听器。
+ *
+ * 为什么：一屏 30 个学生 × (姓名格 6 个 + 7 个日期格) ≈ 390 个监听器，
+ * 而网格每 15s 整表重渲染一次 —— 逐格重绑是纯浪费。委托后监听器数量与学生数无关。
+ *
+ * 长按（触屏双击的替代）也放在这里：同一时刻只有一根手指，长按状态放委托层即可，
+ * 不需要每个姓名格各存一份定时器。
+ */
+function bindWeeklyGridDelegation(tbody) {
+    if (tbody.__weeklyGridDelegated) return;
+    tbody.__weeklyGridDelegated = true;
+
+    let longPressTimer = null;
+    let longPressFired = false;
+    const clearLongPress = () => {
+        if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null; }
+    };
+
+    const studentOf = (el) => {
+        const cell = el && el.closest ? el.closest('[data-student-id]') : null;
+        if (!cell) return null;
+        return {
+            id: cell.dataset.studentId,
+            name: cell.dataset.studentName,
+            status: cell.dataset.studentStatus,
+            visit_location: cell.dataset.visitLocation
+        };
+    };
+
+    const isNameCell = (el) => {
+        const cell = el && el.closest ? el.closest('[data-student-name-cell]') : null;
+        return !!cell;
+    };
+
+    // 日期格点击 → 打开排课编辑
+    tbody.addEventListener('click', (e) => {
+        if (longPressFired) {
+            // 长按已触发，紧随其后的 click 要吞掉，否则会连带触发日期格点击
+            longPressFired = false;
+            e.stopPropagation();
+            e.preventDefault();
+            return;
+        }
+        const target = e.target;
+        const cell = target && target.closest ? target.closest('td.schedule-cell') : null;
+        if (!cell) return;
+        const student = studentOf(cell);
+        if (!student) return;
+        if (student.status == 0 || student.status == -1) {
+            if (window.apiUtils) window.apiUtils.showToast('该学生状态异常，无法排课', 'warning');
+            return;
+        }
+        openCellEditor({
+            id: student.id, name: student.name, visit_location: student.visit_location
+        }, cell.dataset.date);
+    });
+
+    // 学生姓名双击 → 导出该学生移动端课表图片
+    tbody.addEventListener('dblclick', (e) => {
+        if (!isNameCell(e.target)) return;
+        const student = studentOf(e.target);
+        if (!student) return;
+        e.stopPropagation();
+        exportStudentMobileView({ id: student.id, name: student.name });
+    });
+
+    // 键盘可达性：姓名格可聚焦，Enter/Space 等价于双击
+    tbody.addEventListener('keydown', (e) => {
+        if (!isNameCell(e.target)) return;
+        const isEnter = e.key === 'Enter';
+        const isSpace = e.key === ' ' || e.key === 'Spacebar';
+        if (!isEnter && !isSpace) return;
+        e.preventDefault();
+        const student = studentOf(e.target);
+        if (!student) return;
+        exportStudentMobileView({ id: student.id, name: student.name });
+    });
+    // 触屏长按 = 双击
+    tbody.addEventListener('touchstart', (e) => {
+        if (!isNameCell(e.target)) return;
+        longPressFired = false;
+        clearLongPress();
+        longPressTimer = setTimeout(() => {
+            longPressFired = true;
+            longPressTimer = null;
+            const student = studentOf(e.target);
+            if (student) exportStudentMobileView({ id: student.id, name: student.name });
+        }, 500);
+    }, { passive: true });
+    tbody.addEventListener('touchmove', clearLongPress, { passive: true });
+    tbody.addEventListener('touchend', clearLongPress, { passive: true });
+    tbody.addEventListener('touchcancel', clearLongPress, { passive: true });
 }
 
 // 按钮在静态 toolbar 上，网格每次重画都会走到这里；绑定是幂等的（共享实现里带标记）。
