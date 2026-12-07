@@ -34,7 +34,7 @@
 const db = require('./../db/db');
 const logger = require('../utils/logger');
 // CHANGE_ACTIONS 的唯一源也在 shared-utils：写方（这里）与约束方（迁移的 chk_scl_action CHECK）吃同一份
-const { LIFECYCLE_MAP, CATEGORY_MAP, INACTIVE_LIFECYCLES, CHANGE_ACTIONS, splitStatus } = require('../utils/shared-utils');
+const { LIFECYCLE_MAP, CATEGORY_MAP, INACTIVE_LIFECYCLES, CHANGE_ACTIONS, splitStatus, normTime } = require('../utils/shared-utils');
 
 const LIFECYCLES = Object.keys(LIFECYCLE_MAP);
 const CATEGORIES = Object.keys(CATEGORY_MAP);
@@ -195,14 +195,31 @@ const sqlNotMovedAway = (alias = 'ca') =>
  * 复用同号的那位学生身上，计划列被静默整行抹掉（钱不算错，但报销单少一行）。
  * 号段重编写的是 user_id_migrated 而不是 pair_patch，天然不进这里。
  */
-const sqlStudentSwapped = (alias = 'ca') => `EXISTS (
-    SELECT 1 FROM session_change_logs sw
-    WHERE sw.session_id = ${alias}.session_id
-      AND sw.action = 'pair_patch' AND sw.pair_kind = 'student'
-      AND sw.pair_uid = ${alias}.student_uid
-      AND (sw.changes->'student_id'->>'to') = ${alias}.student_id::text
-      AND (sw.changes->'student_id'->>'from') IS DISTINCT FROM (sw.changes->'student_id'->>'to')
-)`;
+/**
+ * 「本行学生 pair 确实改属过（跨学生调整）」—— 按 (场次, pair uid, 改属目标学生 id)
+ * 三元组判定：当前学生的 uid 曾有一条 pair_patch 把 student_id 改成它现在的值，
+ * 且 from ≠ to（no-op 补丁不算）。
+ *
+ * 为什么用 LEFT JOIN 而不是逐行 EXISTS：v_session_pairs 是教师 × 学生的叉积，
+ * 一场 2 师 3 生会被展开成 6 行，旧写法的相关子查询把同一条 change log 查 6 次。
+ * 改成把 change_logs 按三元组 DISTINCT 一次、再 LEFT JOIN，扫描次数与输出行数解耦。
+ * 口径仍以本函数为唯一源（报销视图与 Excel 计划列置空共用）。
+ *
+ * 用法：SELECT 列表里放 sqlStudentSwapped('ca')，FROM 后面放 sqlSwappedJoin('ca')。
+ */
+const sqlStudentSwapped = (alias = 'ca') => `(sw.hit IS NOT NULL)`;
+
+/** 与 sqlStudentSwapped 配套的 JOIN 子句（放在 FROM v_session_pairs 之后） */
+const sqlSwappedJoin = (alias = 'ca') => `LEFT JOIN (
+        SELECT DISTINCT sw0.session_id, sw0.pair_uid,
+               (sw0.changes->'student_id'->>'to') AS to_student_id,
+               1 AS hit
+          FROM session_change_logs sw0
+         WHERE sw0.action = 'pair_patch' AND sw0.pair_kind = 'student'
+           AND (sw0.changes->'student_id'->>'from') IS DISTINCT FROM (sw0.changes->'student_id'->>'to')
+    ) sw ON sw.session_id = ${alias}.session_id
+       AND sw.pair_uid = ${alias}.student_uid
+       AND sw.to_student_id = ${alias}.student_id::text`;
 
 /** 场次内下一个可用 uid：取当前数组里未占用的最小序号，避免复用刚删掉的编号 */
 function nextUid(pairs, prefix) {
@@ -602,6 +619,26 @@ async function createSessions(payloads, actor) {
         };
     });
 
+    // 批内去重：同一批里（AI 确认一次可提交多条预览）出现两条「日期 + 起止时间 + 教师集合 +
+    // 学生集合」完全相同的场次时，落库就是两行一模一样的课。业务允许时段重叠，
+    // 但完全重复的一行不是业务意图（模型重复生成 / 用户连点确认）。
+    // 集合比较用排序后的 id 串，忽略入参顺序。
+    const seenKey = new Set();
+    for (const b of built) {
+        const teacherKey = [...new Set(b.teachers.map(t => Number(t.teacher_id)))].sort((x, y) => x - y).join(',');
+        const studentKey = [...new Set(b.students.map(st => Number(st.student_id)))].sort((x, y) => x - y).join(',');
+        const key = [
+            b.payload.class_date, normTime(b.payload.start_time), normTime(b.payload.end_time),
+            teacherKey, studentKey
+        ].join('|');
+        if (seenKey.has(key)) {
+            throw new SessionValidationError(
+                `本批包含完全重复的排课（${b.payload.class_date} ${normTime(b.payload.start_time)}-${normTime(b.payload.end_time)}），请去掉重复项后再提交`
+            );
+        }
+        seenKey.add(key);
+    }
+
     // 引用校验对整批做一次（去重后 id 集合通常很小）
     await assertReferences({
         teacherIds: built.flatMap(b => b.teachers.map(t => t.teacher_id)),
@@ -762,6 +799,56 @@ async function cancelSession(id, actor) {
         operatorId: actor && actor.id, actorType: actor && actor.actorType, note: '整场取消'
     })));
     return { updated: true, session: r.rows[0] };
+}
+
+/**
+ * 批量确认教师 pair（管理员「确认本场」一次确认多位教师）。
+ *
+ * 与 setTeacherStatus 语义相同：只换生命周期位、类别位原样保留；区别是**一条 UPDATE
+ * 改掉多个 uid**，再一次性写审计。旧实现是对每位教师串行调 setTeacherStatus
+ * （每人「写前读整场 + UPDATE + 审计 INSERT」≈3 次远程往返），4 位教师≈12 次。
+ *
+ * uids 为 null/空 时确认本场全部教师 pair。返回与单条版同形的 { updated, session }。
+ */
+async function confirmTeacherPairs(id, uids, actor, note, tx = null) {
+    const q = pickQ(tx);
+    const before = await getSessionById(id, q);
+    if (!before) return { updated: false, notFound: true };
+
+    const targetUids = (uids && uids.length > 0)
+        ? uids.map(String)
+        : (before.teachers || []).map(p => String(p.uid));
+    if (targetUids.length === 0) return { updated: false, notFound: true };
+
+    const r = await q(
+        `UPDATE course_sessions cs
+            SET teachers = (
+                  SELECT jsonb_agg(
+                           CASE WHEN e->>'uid' = ANY($2::text[])
+                                THEN jsonb_set(e, '{status}',
+                                       to_jsonb(split_part(e->>'status', '.', 1) || '.confirmed'))
+                                ELSE e END
+                           ORDER BY ord)
+                    FROM jsonb_array_elements(cs.teachers) WITH ORDINALITY AS a(e, ord)),
+                updated_at = CURRENT_TIMESTAMP, updated_by = $3
+          WHERE cs.id = $1
+          RETURNING ${SESSION_COLUMNS}`,
+        [id, targetUids, resolveAuditActorId(actor)]
+    );
+    if (r.rowCount === 0) return { updated: false, notFound: true };
+
+    const after = r.rows[0];
+    const wanted = new Set(targetUids);
+    const beforeByUid = new Map((before.teachers || []).map(p => [String(p.uid), p]));
+    await writeStatusLogs(tx, (after.teachers || [])
+        .filter(p => wanted.has(String(p.uid)))
+        .map(p => ({
+            sessionId: id, teacherUid: p.uid,
+            oldStatus: (beforeByUid.get(String(p.uid)) || {}).status,
+            newStatus: p.status,
+            operatorId: actor && actor.id, actorType: actor && actor.actorType, note
+        })));
+    return { updated: true, session: after };
 }
 
 /**
@@ -942,6 +1029,64 @@ async function removePair(id, kind, uid, actor, version, tx = null) {
         actorType: actor && actor.actorType
     });
     return { session: r.rows[0] };
+}
+
+/**
+ * 批量归档教师 pair（调整「作废+挪场」路径）。
+ *
+ * 语义与 adjustTeacherPair(detach:true) 完全一致：只把目标 pair 的生命周期位换成
+ * modified_away，**类别位保留**（temp 的课调走仍是 temp.modified_away），不追加增补 pair。
+ * 区别是「一次 UPDATE 改掉全部目标 uid + 各一次批量审计」，
+ * 而不是逐 pair 的「写前读整场 + UPDATE + 状态审计 + 变更审计」。
+ *
+ * uids 传 null/空数组 → 归档本场全部**在职**教师 pair（已取消/已归档的不动）。
+ * version 乐观锁仍然生效：传了过期的 version 会抛 VersionConflictError。
+ */
+async function archiveTeacherPairs(id, uids, actor, note, version, tx = null) {
+    const q = pickQ(tx);
+    const session = await getSessionById(id, q);
+    if (!session) return { notFound: true };
+
+    const arr = session.teachers || [];
+    const wanted = (uids && uids.length > 0)
+        ? new Set(uids.map(String))
+        : new Set(arr.filter(p => isActive(p.status)).map(p => String(p.uid)));
+    if (wanted.size === 0) return { updated: false, notFound: true };
+
+    const targets = arr.filter(p => wanted.has(String(p.uid)));
+    if (targets.length === 0) return { updated: false, notFound: true };
+
+    const movedAwayStatus = (p) => `${splitStatus(p.status).category}.modified_away`;
+    const next = arr.map(p => (wanted.has(String(p.uid))
+        ? { ...p, status: movedAwayStatus(p) }
+        : p));
+
+    const r = await q(
+        `UPDATE course_sessions
+            SET teachers = $1::jsonb, version = version + 1,
+                updated_at = CURRENT_TIMESTAMP, updated_by = $2
+          WHERE id = $3 AND version = $4
+          RETURNING ${SESSION_COLUMNS}`,
+        [JSON.stringify(next), actor && actor.id ? Number(actor.id) : null, id, version]
+    );
+    if (r.rowCount === 0) throw new VersionConflictError();
+
+    const actorId = actor && actor.id ? Number(actor.id) : null;
+    await writeStatusLogs(tx, targets.map(p => ({
+        sessionId: id, teacherUid: p.uid, oldStatus: p.status, newStatus: movedAwayStatus(p),
+        operatorId: actorId, actorType: actor && actor.actorType, note
+    })));
+    await writeChangeLogs(tx, targets.map(p => ({
+        sessionId: id,
+        action: CHANGE_ACTIONS.PAIR_PATCH,
+        pairKind: 'teacher',
+        pairUid: p.uid,
+        changes: { status: { from: p.status, to: movedAwayStatus(p) }, moved_to_new_session: true },
+        operatorId: actorId,
+        actorType: actor && actor.actorType,
+        note: note || '作废+挪场'
+    })));
+    return { updated: true, session: r.rows[0] };
 }
 
 /**
@@ -1397,6 +1542,7 @@ module.exports = {
     sqlActiveTeacherPairJsonb,
     sqlNotMovedAway,
     sqlStudentSwapped,
+    sqlSwappedJoin,
     // 读
     getSessionById,
     countUserImpact,
@@ -1406,6 +1552,8 @@ module.exports = {
     updateSessionHeader,
     updatePairsBatch,
     setTeacherStatus,
+    confirmTeacherPairs,
+    archiveTeacherPairs,
     cancelSession,
     patchPair,
     addPair,

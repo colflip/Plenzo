@@ -161,8 +161,19 @@ const asJsonb = (v) => JSON.stringify(v === undefined ? null : v);
  * 逐学生金额写入：一条 UPDATE 把这一格的钱写进 `teachers[i].fees[学生 uid]`，
  * 同时把该教师 pair 的「整趟一笔」两个金额清空 —— 这一趟从「一笔钱盖全场学生」
  * 转成「每人各填各的」，之后合计按学生逐份相加，不再按 (场次, 老师) 折叠。
- * 学生 uid 走 `ARRAY['fees', $n]` 当参数传，不拼进 SQL 文本。
- * 参数：$1 场次 id、$2 教师 uid、$3 费用状态（可空=不改）、$4 学生 uid、$5 该学生那份金额对象
+ *
+ * 参数：$1 场次 id、$2 教师 uid、$3 费用状态（可空=不改）、$4 该 pair 的新 fees 映射
+ *       （整趟金额在 JS 侧算好后一并清空，SQL 不再单独处理）
+ *
+ * 【关键】整趟金额清空前，先把它复制到**还没填格的学生**：
+ * 这一趟从「一笔钱盖全场学生」转成「每人各填各的」时，只填了一格就清空整趟，
+ * 会让还没填格的学生读到 fee_scope='pair' + 金额 NULL —— 他们的那一份凭空消失
+ * （报销单上整行不见）。所以：
+ *   · 已经填过自己格子的学生 → 保留他填的值（用户填多少就是多少，系统不代改）；
+ *   · 还没填格的学生 → 继承原来的整趟金额；
+ *   · 然后才清空整趟金额。
+ *
+ * 映射在 JS 侧算好（spreadFeesToStudents），SQL 只做整体替换 —— 一次远程往返。
  */
 function buildStudentFeePatchSql() {
     return `
@@ -175,12 +186,10 @@ function buildStudentFeePatchSql() {
                                    jsonb_set(
                                      jsonb_set(
                                        jsonb_set(
-                                         e, '{fees}',
-                                         CASE WHEN jsonb_typeof(e -> 'fees') = 'object'
-                                              THEN e -> 'fees' ELSE '{}'::jsonb END),
-                                     ARRAY['fees', $4::text], $5::jsonb),
-                                   '{transport_fee}', 'null'::jsonb),
-                                 '{other_fee}', 'null'::jsonb),
+                                         e, '{fees}', $4::jsonb),
+                                     -- 整趟金额清空（已在 JS 侧分摊到未填格的学生）
+                                     '{transport_fee}', 'null'::jsonb),
+                                   '{other_fee}', 'null'::jsonb),
                                  -- $3 为空时保持原值（两个都是 NULL 时 jsonb_set 等于不动这一键）
                                  '{fee_status}', COALESCE(to_jsonb($3::text), e -> 'fee_status'))
                           ELSE e END
@@ -189,6 +198,39 @@ function buildStudentFeePatchSql() {
                updated_at = CURRENT_TIMESTAMP
          WHERE cs.id = $1
            AND EXISTS (SELECT 1 FROM jsonb_array_elements(cs.teachers) x WHERE x->>'uid' = $2)`;
+}
+
+/**
+ * 把「这一趟一笔」的金额摊进每个还没填格的学生格。
+ *
+ * 为什么不直接在 SQL 里做：分摊需要「谁已经填过自己的格子」这一判断，
+ * 在 SQL 的 jsonb_set 嵌套里写出来极难读且易错（曾经就写错成无条件置 null）。
+ * 这里在 JS 里算好整个 fees 映射，SQL 只做一次整体替换。
+ *
+ * @param {object} pair - 教师 pair（含 fees 映射与整趟金额）
+ * @param {Array} studentUids - 本场全部学生的 uid
+ * @param {string} targetUid - 本次要写的那位学生 uid
+ * @param {object} targetFees - 本次写入的那位学生的金额对象
+ * @returns {object} 新的 fees 映射
+ */
+function spreadFeesToStudents(pair, studentUids, targetUid, targetFees) {
+    const existing = (pair && pair.fees && typeof pair.fees === 'object') ? pair.fees : {};
+    const tripTransport = pair && pair.transport_fee != null ? Number(pair.transport_fee) : 0;
+    const tripOther = pair && pair.other_fee != null ? Number(pair.other_fee) : 0;
+    const next = {};
+
+    for (const uid of studentUids || []) {
+        const key = String(uid);
+        if (key === String(targetUid)) continue;              // 本次这一格后面单独写
+        const filled = existing[key];
+        if (filled && typeof filled === 'object') {
+            next[key] = filled;                               // 已填过的保留用户填的值
+        } else {
+            next[key] = { transport_fee: tripTransport, other_fee: tripOther }; // 没填过的继承整趟金额
+        }
+    }
+    next[String(targetUid)] = targetFees;
+    return next;
 }
 
 /**
@@ -208,17 +250,26 @@ function buildStudentFeePatchSql() {
  * @param {{sessionId:number, teacherUid:string}} target
  * @param {object} opt tFee/oFee 金额；studentUid 非空时按学生写；
  *   targetStatus 非 null 时一并写入 fee_status（null = 保持原状态）
+ * @param {object} [opt.pair] 该教师 pair（含整趟金额与已有 fees 映射）。
+ *   传了才能把整趟金额分摊给没填格的学生；不传则退回「只写这一格」的老行为。
+ * @param {Array} [opt.studentUids] 本场全部学生的 uid（配合 opt.pair 使用）
  */
 async function updateScheduleFeesInTx(tx, target, {
-    tFee, oFee, studentUid, oldTFee, oldOFee, targetStatus, oldStatus, operatorId, operatorRole
+    tFee, oFee, studentUid, oldTFee, oldOFee, targetStatus, oldStatus, operatorId, operatorRole,
+    pair = null, studentUids = null
 }) {
     const sessionId = typeof target === 'object' ? target.sessionId : target;
     const teacherUid = typeof target === 'object' ? target.teacherUid : null;
 
     if (studentUid != null) {
+        // 整趟金额清空前先分摊给没填格的学生 —— 否则他们的那一份会凭空消失。
+        // 没有 pair / 学生名单时（老调用方）退回报纸写这一格。
+        const feesMap = (pair && Array.isArray(studentUids))
+            ? spreadFeesToStudents(pair, studentUids, studentUid, { transport_fee: tFee, other_fee: oFee })
+            : { [String(studentUid)]: { transport_fee: tFee, other_fee: oFee } };
         await tx(buildStudentFeePatchSql(), [
             sessionId, String(teacherUid), targetStatus == null ? null : String(targetStatus),
-            String(studentUid), asJsonb({ transport_fee: tFee, other_fee: oFee })
+            asJsonb(feesMap)
         ]);
     } else {
         const keys = ['transport_fee', 'other_fee'];
@@ -446,11 +497,28 @@ async function batchUpdateScheduleFeesInTx(tx, updates, { actor, operatorId, aut
                 });
             }
             if (u.studentUid != null) {
-                // 整趟一笔 → 逐学生：这一趟的钱改由每人一格，原来的整趟数就此作废
-                nextPair.fees = withStudentFee(nextPair, u.studentUid, u.tFee, u.oFee);
+                // 整趟一笔 → 逐学生：这一趟的钱改由每人一格，原来的整趟数就此作废。
+                // 清空整趟之前先把整趟金额分摊给**还没填格**的学生 ——
+                // 否则他们读到 fee_scope='pair' + 金额 NULL，那一份凭空消失。
+                nextPair.fees = spreadFeesToStudents(
+                    nextPair,
+                    (session.students || []).map(s => s.uid),
+                    u.studentUid,
+                    { transport_fee: u.tFee, other_fee: u.oFee }
+                );
                 nextPair.transport_fee = null;
                 nextPair.other_fee = null;
             } else {
+                // 整趟一笔：若该 pair 已有学生格，视图与 effectiveFeeOf 都优先读学生格，
+                // 这笔整趟金额就永远看不见 —— 静默无效比报错更糟，明确拒绝。
+                const cellKeys = Object.keys(studentFeesOf(nextPair));
+                if (cellKeys.length > 0) {
+                    throw new AppError({
+                        code: 'BAD_REQUEST',
+                        statusCode: 400,
+                        message: '这一趟已按学生分别填写费用，不能再写「整趟一笔」金额；请按学生逐份填写'
+                    });
+                }
                 nextPair.transport_fee = u.tFee;
                 nextPair.other_fee = u.oFee;
             }
