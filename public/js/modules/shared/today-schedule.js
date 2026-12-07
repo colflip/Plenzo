@@ -433,6 +433,27 @@ function isRecordType(schedule) {
     return getScheduleTypeLabel(schedule).includes('记录');
 }
 
+/**
+ * 合并行的「首人」：teacher_id 最小者（1206 裁定，与卡片、导出文件同口径）。
+ * 记录类也参与 —— 它的显示顺序沉底，但类型定义按首人。
+ */
+function primaryOfGroup(courses) {
+    const list = (Array.isArray(courses) ? courses : []).filter(Boolean);
+    if (list.length === 0) return null;
+    const rt = (typeof window !== 'undefined' && window.ScheduleCalendarCore)
+        ? window.ScheduleCalendarCore.RichText
+        : null;
+    if (rt && typeof rt.primaryByTeacherId === 'function') return rt.primaryByTeacherId(list);
+    let best = null;
+    let bestId = Infinity;
+    for (const c of list) {
+        const n = Number(c.teacher_id);
+        if (!Number.isFinite(n)) continue;
+        if (n < bestId) { bestId = n; best = c; }
+    }
+    return best || list[0];
+}
+
 /** 导出文件的颜色口径：红 = 评审族 + 咨询族，蓝 = 集体活动，其余黑 */
 function getTypeColorClass(category) {
     const tc = (typeof window !== 'undefined' && window.TypeConversion) || null;
@@ -482,10 +503,14 @@ function mergeReviewCounseling(items, groupFields) {
 /**
  * 合并段教师列表：普通老师在前、「记录」类老师（评审记录/咨询记录）最后；
  * 记录类老师名称后跟随具体类型徽章（评审记录/咨询记录…），临时加课为文本标注（临时加课）。
- * 类别徽章（评审/咨询/入户…）由渲染器放在教师列表之后
+ * 类别徽章（评审/咨询/入户…）由渲染器放在教师列表之后。
+ *
+ * 合并行的类别徽章按「首人」（teacher_id 最小者）定，1206 裁定：卡片、导出文件、
+ * 今日排课三处口径一致 —— 首人是什么类型，这一行就显示什么类型。
  */
 function buildMergedParts(courses) {
-    const category = getMergeCategory(courses[0]);
+    const primary = primaryOfGroup(courses);
+    const category = getMergeCategory(primary);
     const withMeta = courses.map(course => {
         const label = getScheduleTypeLabel(course);
         return { course, label, isRecord: isRecordType(course) };
@@ -512,7 +537,7 @@ function buildMergedParts(courses) {
     return {
         parts,
         badge: {
-            label: getScheduleTypeLabel(courses[0]),
+            label: getScheduleTypeLabel(primary),
             typeClass: getTypeColorClass(category)
         }
     };

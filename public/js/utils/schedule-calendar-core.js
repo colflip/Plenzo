@@ -256,6 +256,46 @@
             return name.includes('record') || typeLabel(schedule).includes('记录');
         },
 
+        /** 该条排课是否「线上」形态（中文 description 与英文 slug 都认） */
+        isOnlineType(schedule) {
+            const label = typeLabel(schedule);
+            if (TypeConversion.isOnline(label)) return true;
+            return TypeConversion.isOnline(schedule.type_name || '');
+        },
+
+        /**
+         * 合并组「首人」：组内 teacher_id 最小者（1206 裁定：首人是什么类型，这张卡就是什么类型）。
+         * 记录类教师同样参与 —— 它的类型折回基础类型后与其他人一致，只影响头标签是否保留线上。
+         * 缺 teacher_id 的排到最后（不参与定义），全缺时退回数组第一个。
+         */
+        primaryByTeacherId(schedules) {
+            const list = (Array.isArray(schedules) ? schedules : []).filter(Boolean);
+            if (list.length === 0) return null;
+            let best = null;
+            let bestId = Infinity;
+            for (const s of list) {
+                const n = Number(s.teacher_id);
+                if (!Number.isFinite(n)) continue;
+                if (n < bestId) { bestId = n; best = s; }
+            }
+            return best || list[0];
+        },
+
+        /**
+         * 单条记录的卡片头标签：折回基础类型（去「记录」后缀），但**保留「（线上）」**。
+         * 卡片合并头用它（首人是什么类型，这张卡就显示什么类型）。
+         * 英文 slug（review_online 等）先经 TYPE_DISPLAY_MAP 翻成中文再折，
+         * 线上标记统一全角括号，与数据库 description 的写法一致。
+         */
+        getCardDisplayType(schedule) {
+            const display = RichText.getDisplayTypeName(schedule);
+            if (!display) return '';
+            const online = RichText.isOnlineType(schedule);
+            let text = display.replace(/记录$/, '').trim();
+            text = text.replace(/[（(]线上[)）]/g, '').trim();
+            return online ? `（线上）${text}` : text;
+        },
+
         getFoldedDisplayType(schedule) {
             // 段标签用的折叠名：折叠「记录」后缀 + **整体去掉 (线上) 前缀**。
             // 线上不再单独成段（旧输出「(线上)评审(14:00-15:30)：高渊」），
@@ -327,7 +367,7 @@
             const items = sorted.map(s => {
                 const dt = RichText.getFoldedDisplayType(s);
                 const isRecord = RichText.isRecordType(s);
-                const isOnline = RichText.normalizeOnlineParens(typeLabel(s)).includes('(线上)');
+                const isOnline = RichText.isOnlineType(s);
                 const category = statusCategory(s);
                 const marker = category === 'temp' ? '+'
                     : (category === 'adjusted' || s.status === 'modified_away') ? '~'
@@ -454,10 +494,12 @@
             };
         },
 
-        // 段标签：组内老师**全部线上** → 类型前缀式「（线上）评审」；
-        // 线上线下混合 → 基类标签 + 老师名后缀式「评审(...)：…，高渊(线上)」（0829 图2 裁定）
+        // 段标签由「首人」（teacher_id 最小者）决定（1206 裁定）：
+        //   首人线上 → 整段挂类型前缀「（线上）评审」，人名保持干净；
+        //   首人线下 → 段标签是基础类型「评审」，线上的人名后缀补「(线上)」，信息不丢。
         _segmentLabel(group, dt) {
-            return group.every(it => it.isOnline) ? `（线上）${dt}` : dt;
+            const primary = RichText.primaryByTeacherId(group.map(it => it.s));
+            return (primary && RichText.isOnlineType(primary)) ? `（线上）${dt}` : dt;
         },
 
         // 老师展示名：混合组里线上老师挂名字后缀；全线上组后缀让位于段标签，名字保持干净

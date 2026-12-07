@@ -23,6 +23,45 @@ export function isRecordTypeOf(schedule) {
     return /记录/.test(String(schedule.schedule_type_cn || schedule.schedule_type || ''));
 }
 
+/** 该条排课是否线上形态；复用 RichText 判定，无全局组件时按文案兜底 */
+export function isOnlineTypeOf(schedule) {
+    const rt = richText();
+    if (rt && typeof rt.isOnlineType === 'function') return !!rt.isOnlineType(schedule);
+    return /[（(]线上[)）]|^线上|online/i.test(
+        String(schedule.schedule_type_cn || schedule.schedule_type || '')
+    );
+}
+
+/**
+ * 组内「首人」：teacher_id 最小者，决定这张卡的类型（1206 裁定）。
+ * 记录类也参与 —— 显示顺序里它沉底，但类型定义不受显示顺序影响。
+ */
+export function primaryOfGroup(group) {
+    const rt = richText();
+    if (rt && typeof rt.primaryByTeacherId === 'function') return rt.primaryByTeacherId(group);
+    const list = (Array.isArray(group) ? group : []).filter(Boolean);
+    if (list.length === 0) return null;
+    let best = null;
+    let bestId = Infinity;
+    for (const s of list) {
+        const n = Number(s.teacher_id);
+        if (!Number.isFinite(n)) continue;
+        if (n < bestId) { bestId = n; best = s; }
+    }
+    return best || list[0];
+}
+
+/**
+ * 卡片的类型头标签：折回基础类型（去「记录」后缀）但保留「（线上）」。
+ * 与导出文件的段标签同口径（首人定义）。
+ */
+export function cardTypeLabelOf(schedule) {
+    if (!schedule) return '';
+    const rt = richText();
+    if (rt && typeof rt.getCardDisplayType === 'function') return rt.getCardDisplayType(schedule);
+    return String(schedule.schedule_type_cn || schedule.schedule_type || '').trim();
+}
+
 /**
  * 组内老师排序（PC 卡片与移动端视图统一口径）：
  * 记录类老师沉底，其余按 teacher_id 升序；同优先级内也按 teacher_id 升序。
@@ -94,9 +133,10 @@ export function buildCardTeacherArea(group, options) {
         return wrap;
     }
 
-    // 组内可能混类型（一条记录多位老师不同类型）：取组内主类型定颜色。
-    // 排序后记录类沉底，主类型取首位普通老师的折叠类型。
-    const primary = ordered.find(rec => !isRecordTypeOf(rec)) || ordered[0];
+    // 组内可能混类型（一条记录多位老师不同类型）：取组内主类型定颜色与头标签。
+    // 1206 裁定：头标签由 teacher_id 最小的教师决定（记录类也参与），并保留「（线上）」——
+    // 以前取「首个非记录类」再用 getCardTypeKey，会把线上标记整个剥掉。
+    const primary = primaryOfGroup(ordered);
     const category = getCardTypeKey(primary);
     const tc = (typeof window !== 'undefined' && window.TypeConversion) || null;
     const colorKind = tc && typeof tc.getColorKind === 'function'
@@ -104,7 +144,7 @@ export function buildCardTeacherArea(group, options) {
         : 'black';
 
     if (colorKind === 'red' || colorKind === 'blue') {
-        wrap.appendChild(buildFamilyInline(ordered, opts, cls, category, colorKind));
+        wrap.appendChild(buildFamilyInline(ordered, opts, cls, primary, colorKind));
     } else if (opts.nonFamilyLayout === 'inline') {
         wrap.appendChild(buildTeacherFlow(ordered, opts, cls));
     } else {
@@ -156,17 +196,25 @@ function buildTeacherFlow(ordered, opts, cls) {
  * 红蓝色族多人内联版式：「评审：张三 状态，李四 状态」。
  * 整行着色（集体活动蓝 / 评审咨询红）；状态节点若自带配色（chip/下拉）则不受行色影响，
  * 行内人名之间的「，」分隔符保留（这是用户指定的族内格式）。
+ *
+ * 类型头标签与线上标记（1206 裁定，与导出文件同口径）：
+ *   - 头标签由组内 teacher_id 最小的教师决定，折掉「记录」后缀、保留「（线上）」；
+ *   - 首人线上 → 头标签已是「（线上）评审」，人名不再逐个标线上；
+ *   - 首人线下、组内有线上老师 → 那些人名后缀补「(线上)」，信息不丢。
  */
-function buildFamilyInline(ordered, opts, cls, category, colorKind) {
+function buildFamilyInline(ordered, opts, cls, primary, colorKind) {
     const inline = createElement('div', `${cls.inline} ${colorKind === 'red' ? cls.colorRed : cls.colorBlue}`);
+    const label = cardTypeLabelOf(primary) || getCardTypeKey(primary);
+    const labelIsOnline = /[（(]线上[)）]/.test(label);
     const head = createElement('span', cls.head, {
-        textContent: `${category}：`
+        textContent: `${label}：`
     });
     inline.appendChild(head);
 
     ordered.forEach((rec, index) => {
+        const onlineSuffix = (!labelIsOnline && isOnlineTypeOf(rec)) ? '(线上)' : '';
         inline.appendChild(createElement('span', cls.person, {
-            textContent: opts.personName(rec) + (isRecordTypeOf(rec) ? '（记录）' : '')
+            textContent: opts.personName(rec) + onlineSuffix + (isRecordTypeOf(rec) ? '（记录）' : '')
         }));
         if (opts.buildStatusNode) {
             const statusNode = opts.buildStatusNode(rec);
