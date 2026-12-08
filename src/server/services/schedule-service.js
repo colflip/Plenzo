@@ -1797,18 +1797,21 @@ class ScheduleService {
         const beijingYear = beijingCalendarParts(beijingNow).year;
         const yearStart = `${beijingYear}-01-01`;
         const nextYearStart = `${beijingYear + 1}-01-01`;
-        // 参数顺序：$1 = actorId（仅 L3 有）、$2..$5 = 月起/月末/周起/周止/年起/次年起
-        const pMonthStart = params.length + 2;
-        const pMonthEnd = params.length + 3;
-        const pWeekStart = params.length + 4;
-        const pWeekEnd = params.length + 5;
-        const pYearStart = params.length + 6;
-        const pNextYearStart = params.length + 7;
+        // 参数顺序由实际入数组的位置决定：窗口参数先占位，L3 的 actorId 追加在末尾。
+        // 不能假设「$1 恒为 actorId」—— 非 L3 没有该参数，写死 +2 会让 SQL 引用
+        // 不存在的 $1、并把 $2..$7 推到绑定值之外，pg 报
+        // 'could not determine data type of parameter $1'（2026-12-07 首页 500）。
+        const pMonthStart = params.length + 1;
+        const pMonthEnd = params.length + 2;
+        const pWeekStart = params.length + 3;
+        const pWeekEnd = params.length + 4;
+        const pYearStart = params.length + 5;
+        const pNextYearStart = params.length + 6;
         params.push(monthWindow.startDate, monthWindow.endDate,
             weekWindow.startDate, weekWindow.endDate, yearStart, nextYearStart);
         if (scope) {
-            params.unshift(scope.actorId);
-            scopeSql = ` AND ${scope.clause.replace('$ACTOR_ID', '$1')}`;
+            params.push(scope.actorId);
+            scopeSql = ` AND ${scope.clause.replace('$ACTOR_ID', `$${params.length}`)}`;
         }
         // 7 个排课指标压在同一条语句里、且只扫描一次视图。旧写法是 7 个各自
         // `FROM v_session_pairs` 的子查询 —— 视图是 teachers × students 的叉积，
