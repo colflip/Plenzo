@@ -241,6 +241,37 @@
             height: 45px;
         }
 
+        .login-card input.form-input {
+            padding-top: var(--spacing-3);
+            padding-right: var(--spacing-4);
+            padding-bottom: var(--spacing-3);
+            padding-left: 48px;
+            line-height: var(--lh-tight);
+            background-color: var(--color-gray-100);
+            border: 1px solid transparent;
+            border-radius: 12px;
+        }
+
+        .login-card input.form-input:hover {
+            background-color: white;
+            border-color: var(--color-gray-300);
+        }
+
+        .login-card input.form-input:focus {
+            background-color: white;
+            border-color: var(--color-primary-500);
+            box-shadow: 0 0 0 4px var(--color-primary-100);
+        }
+
+        #loginBtn {
+            background-color: var(--color-primary-600);
+            border-color: var(--color-primary-600);
+        }
+
+        #loginBtn:hover:not(:disabled) {
+            background-color: var(--color-primary-700);
+        }
+
         /* 窄屏适配：body 左右各 100px 留白 + 卡片固定 380px，在 <580px 会横向溢出。
            这个溢出在加入底图之前就存在（已用 git 原始版验证），与底图无关。 */
         @media (max-width: 600px) {
@@ -262,69 +293,10 @@
 
 
 
-        /* >>> su-bg:start */
-        /* ============================================
-         * 苏堤淡彩底图（内联 SVG，非图片文件）
-         *
-         * 改配色 → 只动下面 --su-1..N 这几个变量
-         * 改大小 → 动 --su-height / --su-opacity
-         * 整层关掉 → .su-bg{display:none}
-         * ============================================ */
-        :root {
-            --su-1: #dee2de;
-            --su-2: #d9dcd8;
-            --su-3: #d0dad2;
-            --su-4: #ccd4cb;
-            --su-5: #b7bfb2;
-            --su-opacity: 0.9;
-            /* .su-bg 底色 = 调色板的中间色。改色时 --su-1..N 改了，背景自动跟 —— 不会再脱节 */
-            --su-bg-color: var(--su-3);
-            /* 底图原始比例 1872:542 ≈ 3.45:1。带高按 42vh 给，
-               在 1440 宽下约 378px —— 接近 417px 的「不裁切高度」，
-               裁掉的只是顶部一点天空，桥和树都完整。 */
-            --su-height: clamp(190px, 42vh, 470px);
-        }
-
-        .su-bg {
-            position: fixed;
-            left: 0;
-            right: 0;
-            bottom: 0;
-            height: var(--su-height);
-            /* -2：压在 #ink-bg（-1）之下，两层都在内容之下 */
-            z-index: -2;
-            background: var(--su-bg-color);
-            pointer-events: none;
-            opacity: var(--su-opacity);
-            /* 顶部渐隐，让它化进页面底色而不是一条硬边 */
-            -webkit-mask-image: linear-gradient(to top, #000 0%, #000 74%, transparent 100%);
-            mask-image: linear-gradient(to top, #000 0%, #000 74%, transparent 100%);
-        }
-
-        .su-bg svg {
-            display: block;
-            width: 100%;
-            height: 100%;
-        }
-
-        @media (max-width: 768px) {
-            :root {
-                --su-opacity: 0.78;
-                --su-height: clamp(150px, 27vh, 260px);
-            }
-        }
-        /* <<< su-bg:end */
     </style>
 </head>
 
 <body>
-    <!-- >>> su-bg:start （由 scripts/build-login-bg.py 生成，勿手改） -->
-    <!-- 苏堤淡彩底图。矢量正文在 /assets/su-bg.svg，由 /js/utils/su-bg.js 取回后
-         注入进这个容器。为什么不内联 / 为什么载体是 hidden <img>：见
-         scripts/build-login-bg.py 顶部说明（配色见 <style> 里的 --su-* 变量）。 -->
-    <div class="su-bg"><img src="/assets/su-bg.svg" alt="" aria-hidden="true" hidden></div>
-    <!-- <<< su-bg:end -->
-
 
 
 
@@ -429,7 +401,6 @@
     <script src="/js/core/api-client.js"></script>
     <script src="/js/core/main.js"></script>
     <script src="/js/utils/ink-blot.js"></script>
-    <script src="/js/utils/su-bg.js"></script>
 </body>
 
 </html>
