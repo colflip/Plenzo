@@ -2,7 +2,7 @@
   "name": "plenzo-router",
   "version": "1.0.0",
   "private": true,
-  "description": "Plenzo 统一入口 Worker：一个域名 → Render（主）/ Vercel（备），主源连不上时自动回退",
+  "description": "Plenzo 统一入口 Worker：keepreal.cv（主入口）/ cc.cd（备用）→ Vercel（主源）→ 另两级按入口域名换序，连不上时自动回退",
   "type": "module",
   "scripts": {
     "test": "node --test test/*.test.mjs",

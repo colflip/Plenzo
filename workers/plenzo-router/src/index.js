@@ -1,8 +1,10 @@
 /**
  * Plenzo 统一入口 Worker
  *
- * 一个入口域名 `plenzo.cc.cd` → Vercel（主源）→ Cloudzyro（二级源）→ Render（兜底源），
- * 上游「连不上」时自动降级到下一级。
+ * 两个入口域名共用一个 Worker：主入口 `plenzo.keepreal.cv`，备用 `plenzo.cc.cd`。
+ * 上游「连不上」时自动降级到下一级，三级 origin 相同、只是中间两级按入口域名换位：
+ *   - keepreal.cv：Vercel（主源）→ Render → Cloudzyro
+ *   - cc.cd：     Vercel（主源）→ Cloudzyro → Render（2026-11-14 起的原顺序）
  *
  * 绑定的域名是 Cloudflare 里一个 **active 的 full zone**（`plenzo.cc.cd`，NS 为
  * `elly/vicente.ns.cloudflare.com`）。历史上「子域不能建 zone（API 1116）」的阻塞对
@@ -37,6 +39,25 @@
 const DEFAULT_PRIMARY = 'plenzo.vercel.app';
 const DEFAULT_SECONDARY = 'plenzo.cloudzyro.app';
 const DEFAULT_FALLBACK = 'plenzo.onrender.com';
+
+/**
+ * 两个入口域名共用这一份 Worker（Custom Domain × 2：plenzo.keepreal.cv 主入口、plenzo.cc.cd 备用），
+ * 但回退顺序不同。绑定是脚本级的，不能按域名给不同变量，所以用请求的 Host 来选顺序：
+ *   - 主入口 keepreal.cv（2026-12-11 用户指定）：Vercel → Render → Cloudzyro
+ *   - 其余（cc.cd，历史顺序）：Vercel → Cloudzyro → Render
+ * 只换中间两级的位次，第一级永远是 Vercel，失败经三源回退到 502 的语义不变。
+ */
+const PRIMARY_ENTRY_HOSTS = new Set(['plenzo.keepreal.cv']);
+function orderOrigins(entryHost, primary, secondary, fallback) {
+    return PRIMARY_ENTRY_HOSTS.has(entryHost)
+        ? [primary, fallback, secondary]
+        : [primary, secondary, fallback];
+}
+
+/** 回退响应上的 X-Served-By 取值，跟 origin 本身走（与回退到它的顺序无关）。 */
+function servedByTag(secondary, fallback, originHost) {
+    return `${originHost === fallback ? 'render' : originHost === secondary ? 'cloudzyro' : originHost}-fallback`;
+}
 
 /**
  * 单源超时。默认 10s，可用 `ROUTER_TIMEOUT_MS` 覆盖（也便于测试注入极小值）。
@@ -147,23 +168,17 @@ export default {
         const primaryResponse = await tryOrigin(request.clone(), primaryHost, timeoutMs);
         if (primaryResponse) return primaryResponse;
 
-        // 二级源（Cloudzyro）
+        // 二级源与兜底源：顺序按入口域名决定（见 orderOrigins）
         if (FAILOVER_METHODS.includes(request.method)) {
-            const secondaryResponse = await tryOrigin(request.clone(), secondaryHost, timeoutMs);
-            if (secondaryResponse) {
-                const tagged = new Response(secondaryResponse.body, secondaryResponse);
-                tagged.headers.set('X-Served-By', 'cloudzyro-fallback');
-                return tagged;
-            }
-        }
-
-        // 兜底源（Render）
-        if (FAILOVER_METHODS.includes(request.method)) {
-            const fallbackResponse = await tryOrigin(request.clone(), fallbackHost, timeoutMs);
-            if (fallbackResponse) {
-                const tagged = new Response(fallbackResponse.body, fallbackResponse);
-                tagged.headers.set('X-Served-By', 'render-fallback');
-                return tagged;
+            const entryHost = new URL(request.url).hostname;
+            const [secondaryAttempt, fallbackAttempt] = orderOrigins(entryHost, primaryHost, secondaryHost, fallbackHost).slice(1);
+            for (const originHost of [secondaryAttempt, fallbackAttempt]) {
+                const response = await tryOrigin(request.clone(), originHost, timeoutMs);
+                if (response) {
+                    const tagged = new Response(response.body, response);
+                    tagged.headers.set('X-Served-By', servedByTag(secondaryHost, fallbackHost, originHost));
+                    return tagged;
+                }
             }
         }
 
