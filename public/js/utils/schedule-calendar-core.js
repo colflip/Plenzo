@@ -125,33 +125,82 @@
 
     // ── 日期工具 ──
 
+    /**
+     * 把一个时刻折算成**北京日历日** YYYY-MM-DD。
+     *
+     * 为什么要钉时区：入参是「日历日」还是「时刻」决定口径。库里与前端传的都是
+     * 业务日（YYYY-MM-DD），但 new Date('2026-01-05') 是 UTC 午夜 —— 用本地
+     * getDate() 读回来在 UTC-5 上变成 1 月 4 日，整张日历错一天。
+     * 口径统一到 Asia/Shanghai（与 schedule-helpers.formatDate、shared-utils 的
+     * toBeijingDateKey 一致），时刻则按北京日历日取。
+     */
     function formatLocaleDate(date) {
         if (!date) return '';
         const d = date instanceof Date ? date : new Date(date);
         if (isNaN(d.getTime())) return String(date);
-        const year = d.getFullYear();
-        const month = String(d.getMonth() + 1).padStart(2, '0');
-        const day = String(d.getDate()).padStart(2, '0');
-        return `${year}-${month}-${day}`;
+        // 已经是 YYYY-MM-DD 形态的字符串：按业务日直接用，不做时区折算
+        if (typeof date === 'string' && /^\d{4}-\d{2}-\d{2}/.test(date)) {
+            return date.slice(0, 10);
+        }
+        return new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit'
+        }).format(d);
     }
 
+    /**
+     * 生成 [startDate, endDate] 闭区间内的**业务日**序列。
+     *
+     * 原写法用 `new Date(start)` + `setDate(getDate()+1)` 在本地时区上逐日走，
+     * 于是起点被折算成本地日历日（UTC-5 上 2026-01-05 变 2026-01-04），
+     * 末日也因此丢失一天。这里改为在「北京日历日」上做纯日期算术：
+     * 用 UTC 分量承载日历日（不依赖宿主时区），逐日 +1。
+     */
     function generateDateRange(startDate, endDate) {
         const dates = [];
-        const start = new Date(startDate);
-        const end = new Date(endDate);
-        for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
-            dates.push(formatLocaleDate(d));
+        const startKey = formatLocaleDate(startDate);
+        const endKey = formatLocaleDate(endDate);
+        if (!startKey || !endKey) return dates;
+        const [sy, sm, sd] = startKey.split('-').map(Number);
+        const [ey, em, ed] = endKey.split('-').map(Number);
+        const cur = new Date(Date.UTC(sy, sm - 1, sd));
+        const end = new Date(Date.UTC(ey, em - 1, ed));
+        for (; cur <= end; cur.setUTCDate(cur.getUTCDate() + 1)) {
+            dates.push(cur.toISOString().slice(0, 10));
         }
         return dates;
     }
 
+    /**
+     * 业务日是周几（0 = 周日 … 6 = 周六），只按日历日算，与时区无关。
+     */
+    function businessDayOfWeek(dateKey) {
+        const [y, m, d] = String(dateKey || '').split('-').map(Number);
+        if (!y || !m || !d) return 0;
+        return new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+    }
+
+    /**
+     * 业务日所属的 ISO 8601 周键（YYYY-Wnn）。
+     *
+     * 口径：先把入参折算成北京日历日，再用**只用 UTC 分量**的算法算周号 ——
+     * 这样结果与宿主时区无关（原来用本地 getDay()/getFullYear()，
+     * 在美洲时区 4383 天里有 627 天算错一格）。
+     * 与 shared-utils.beijingWeekWindow 的「周一起点」口径一致。
+     */
     function getISOWeek(date) {
-        const d = new Date(date);
-        d.setHours(0, 0, 0, 0);
-        d.setDate(d.getDate() + 4 - (d.getDay() || 7));
-        const yearStart = new Date(d.getFullYear(), 0, 1);
-        const weekNo = Math.ceil((((d - yearStart) / 86400000) + 1) / 7);
-        return `${d.getFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+        const key = formatLocaleDate(date);
+        if (!key) return '';
+        const [y, m, d] = key.split('-').map(Number);
+        const day = new Date(Date.UTC(y, m - 1, d));
+        const dow = (day.getUTCDay() + 6) % 7;          // 周一 = 0
+        day.setUTCDate(day.getUTCDate() - dow + 3);      // 该周的周四（ISO 定年规则）
+        const isoYear = day.getUTCFullYear();
+        const jan4 = new Date(Date.UTC(isoYear, 0, 4));
+        const jan4Dow = (jan4.getUTCDay() + 6) % 7;
+        const week1Monday = new Date(jan4);
+        week1Monday.setUTCDate(jan4.getUTCDate() - jan4Dow);
+        const weekNo = Math.round((day - week1Monday) / (7 * 86400000)) + 1;
+        return `${isoYear}-W${String(weekNo).padStart(2, '0')}`;
     }
 
     // ── 数据形状兼容助手 ──
@@ -744,7 +793,7 @@
             // fee_status 只决定「报销状态」列，不参与金额显隐（见下面的三态判据）
             if (feeStatus !== 'reimbursed') dayFlags.get(dateStr).allReimbursed = false;
 
-            const rowWeekNum = getISOWeek(new Date(dateStr));
+            const rowWeekNum = getISOWeek(dateStr);
             if (!weekFlags.has(rowWeekNum)) {
                 weekFlags.set(rowWeekNum, { anyRow: false, allReimbursed: true, anyFilled: false });
             }
@@ -808,8 +857,7 @@
             if (!feesByDate.has(f.date)) feesByDate.set(f.date, []);
             feesByDate.get(f.date).push(f);
 
-            const fDate = new Date(f.date);
-            const weekNum = getISOWeek(fDate);
+            const weekNum = getISOWeek(f.date);
             if (!feesByWeek.has(weekNum)) feesByWeek.set(weekNum, []);
             feesByWeek.get(weekNum).push(f);
         }
@@ -876,8 +924,7 @@
         });
 
         dates.forEach(dateStr => {
-            const dateObj = new Date(dateStr);
-            const weekNumber = getISOWeek(dateObj);
+            const weekNumber = getISOWeek(dateStr);
             if (weeklyReimburse.has(weekNumber)) return;
             const weekFlag = weekFlags.get(weekNumber);
             if (!weekFlag || !weekFlag.anyRow) {
@@ -889,8 +936,7 @@
 
         const processedWeeks = new Set();
         dates.forEach(dateStr => {
-            const dateObj = new Date(dateStr);
-            const weekNumber = getISOWeek(dateObj);
+            const weekNumber = getISOWeek(dateStr);
 
             if (processedWeeks.has(weekNumber)) return;
             processedWeeks.add(weekNumber);
@@ -972,11 +1018,11 @@
 
         const calendarData = [];
         dates.forEach(dateStr => {
-            const dateObj = new Date(dateStr);
-            const dayOfWeek = dateObj.getDay();
+            const dayOfWeek = businessDayOfWeek(dateStr);
             const weekStr = WEEKDAYS[dayOfWeek];
             const isSunday = dayOfWeek === 0;
-            const weekNumber = getISOWeek(dateObj);
+            // 直接传业务日字符串：getISOWeek 对 YYYY-MM-DD 短路，不再经本地 Date
+            const weekNumber = getISOWeek(dateStr);
 
             const daySchedules = groupedByDate.get(dateStr) || [];
             const dayWatermark = watermarkTextForDay(daySchedules);
