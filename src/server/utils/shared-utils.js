@@ -273,11 +273,18 @@ function beijingDateAndTime(date) {
             time: `${p2(pick('hour'))}:${p2(pick('minute'))}:${p2(pick('second'))}`
         };
     }
-    // 纯日期形态没有时分秒：时间位固定 '00:00:00'（已测的约定）
-    const parts = toBeijingCalendarParts(date);
-    if (!parts) return null;
-    const p = (n) => String(n).padStart(2, '0');
-    return { date: `${parts.year}-${p(parts.month)}-${p(parts.day)}`, time: '00:00:00' };
+    // 带时分秒的串是瞬时点：按北京墙钟取日与时（'…T23:30:00Z' → 次日 07:30:00）。
+    // 只有纯日期 'YYYY-MM-DD' 没有时分秒，时间位才固定 '00:00:00'。
+    const s = String(date).trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+        const parts = toBeijingCalendarParts(s);
+        if (!parts) return null;
+        const p = (n) => String(n).padStart(2, '0');
+        return { date: `${parts.year}-${p(parts.month)}-${p(parts.day)}`, time: '00:00:00' };
+    }
+    const d = new Date(s);
+    if (Number.isNaN(d.getTime())) return null;
+    return beijingDateAndTime(d);
 }
 
 /**
