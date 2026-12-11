@@ -182,13 +182,67 @@ function slotKeyOf(date, startTime, endTime) {
  * 做法是先按 Asia/Shanghai 取出**日历三元组**，再用 Date.UTC 构造做加减法，
  * 全程不依赖宿主时区，也不会再踩「UTC 组件 + 上海渲染」混用同一天里的两个日期。
  */
-function beijingCalendarParts(date = new Date()) {
-    const parts = new Intl.DateTimeFormat('en-CA', {
-        timeZone: 'Asia/Shanghai',
-        year: 'numeric', month: '2-digit', day: '2-digit'
-    }).formatToParts(date);
-    const pick = (t) => Number(parts.find(p => p.type === t).value);
-    return { year: pick('year'), month: pick('month'), day: pick('day') };
+
+/**
+ * 把入参归一成「北京日历日」的三元组。
+ *
+ * 契约（缺陷 B 的修复）：接受 Date 与 'YYYY-MM-DD'（可带时分秒）两种形态，
+ * 非法输入返回 null 而不是抛 RangeError —— 抛错会让一个普通的脏输入变成
+ * 没人预期的 500。
+ *
+ * 两种字符串要分开看：
+ * - 纯日期 'YYYY-MM-DD'：它就是业务日本身（库里 DATE 取出来的形态），直接取日，
+ *   不做任何时区折算 —— 交给 Date 解析会把 '2026-01-05' 当 UTC 零点，北京已 08:00，
+ *   但若在 UTC+8 宿主上按本地零点再折算就会漂。
+ * - 带时分秒的串：它是一个瞬时点（'…T23:30:00Z'），要按北京日历日折算 —— 那是次日。
+ */
+function toBeijingCalendarParts(value) {
+    if (value === null || value === undefined) return null;
+    if (value instanceof Date) {
+        if (Number.isNaN(value.getTime())) return null;
+        const parts = new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'Asia/Shanghai',
+            year: 'numeric', month: '2-digit', day: '2-digit'
+        }).formatToParts(value);
+        const pick = (t) => Number(parts.find(p => p.type === t).value);
+        return { year: pick('year'), month: pick('month'), day: pick('day') };
+    }
+    const s = String(value).trim();
+    if (s === '') return null;
+    const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+    if (dateOnly) {
+        const year = Number(dateOnly[1]);
+        const month = Number(dateOnly[2]);
+        const day = Number(dateOnly[3]);
+        // 拒绝 '2026-02-31' 这种日历上不存在的日子
+        const check = new Date(Date.UTC(year, month - 1, day));
+        if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) {
+            return null;
+        }
+        return { year, month, day };
+    }
+    const d = new Date(s);
+    if (Number.isNaN(d.getTime())) return null;
+    return toBeijingCalendarParts(d);
+}
+
+/**
+ * 「没传参数」与「传了 null/undefined」必须分开处理：不传 = 取现在，
+ * 显式传 null/undefined = 非法入参，返回 null。
+ *
+ * 不用默认参数来区分 —— 本机 Node（v23.11）在**显式传 undefined** 时也会套用
+ * 默认值，`f(undefined)` 与 `f()` 不可辨。`arguments.length` 没有这个问题。
+ *
+ * @param {IArguments} args
+ * @returns {boolean}
+ */
+function omitted(args) {
+    return args.length === 0;
+}
+
+/** 北京日历三元组；不传参数取「现在」。非法输入返回 null（不抛错）。 */
+function beijingCalendarParts(date) {
+    return toBeijingCalendarParts(omitted(arguments) ? new Date() : date);
 }
 
 /**
@@ -201,19 +255,29 @@ function beijingCalendarParts(date = new Date()) {
  * 用 Intl 取时分秒，不做 `getUTCHours() + 8` 的手工偏移 ——
  * 那在 UTC 20:00 会算出 28 点。
  */
-function beijingDateAndTime(date = new Date()) {
-    const parts = new Intl.DateTimeFormat('en-CA', {
-        timeZone: 'Asia/Shanghai',
-        year: 'numeric', month: '2-digit', day: '2-digit',
-        hour: '2-digit', minute: '2-digit', second: '2-digit',
-        hour12: false
-    }).formatToParts(date);
-    const pick = (t) => Number(parts.find(p => p.type === t).value);
-    const p2 = (n) => String(n).padStart(2, '0');
-    return {
-        date: `${pick('year')}-${p2(pick('month'))}-${p2(pick('day'))}`,
-        time: `${p2(pick('hour'))}:${p2(pick('minute'))}:${p2(pick('second'))}`
-    };
+function beijingDateAndTime(date) {
+    if (omitted(arguments)) return beijingDateAndTime(new Date());
+    if (date === null || date === undefined) return null;
+    if (date instanceof Date) {
+        if (Number.isNaN(date.getTime())) return null;
+        const parts = new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'Asia/Shanghai',
+            year: 'numeric', month: '2-digit', day: '2-digit',
+            hour: '2-digit', minute: '2-digit', second: '2-digit',
+            hour12: false
+        }).formatToParts(date);
+        const pick = (t) => Number(parts.find(p => p.type === t).value);
+        const p2 = (n) => String(n).padStart(2, '0');
+        return {
+            date: `${pick('year')}-${p2(pick('month'))}-${p2(pick('day'))}`,
+            time: `${p2(pick('hour'))}:${p2(pick('minute'))}:${p2(pick('second'))}`
+        };
+    }
+    // 纯日期形态没有时分秒：时间位固定 '00:00:00'（已测的约定）
+    const parts = toBeijingCalendarParts(date);
+    if (!parts) return null;
+    const p = (n) => String(n).padStart(2, '0');
+    return { date: `${parts.year}-${p(parts.month)}-${p(parts.day)}`, time: '00:00:00' };
 }
 
 /**
@@ -222,17 +286,22 @@ function beijingDateAndTime(date = new Date()) {
  */
 function toBeijingDateKey(value) {
     if (value instanceof Date && !Number.isNaN(value.getTime())) {
-        const { year, month, day } = beijingCalendarParts(value);
+        // 有效 Date 走查表，必非空；仍按可空处理，免得这层成为 null 解引用的入口
+        const parts = toBeijingCalendarParts(value);
+        if (!parts) return '';
         const p = (n) => String(n).padStart(2, '0');
-        return `${year}-${p(month)}-${p(day)}`;
+        return `${parts.year}-${p(parts.month)}-${p(parts.day)}`;
     }
     // 字符串形态：库里取出的 date 已是 YYYY-MM-DD（业务日本身），截前 10 位即可
     return String(value == null ? '' : value).slice(0, 10);
 }
 
-/** 本自然月首末日（北京日历），返回 { startDate, endDate } */
-function beijingMonthWindow(now = new Date()) {
-    const { year, month } = beijingCalendarParts(now);
+/** 本自然月首末日（北京日历），返回 { startDate, endDate }；不传参数取本月 */
+function beijingMonthWindow(now) {
+    if (omitted(arguments)) now = new Date();
+    const parts = toBeijingCalendarParts(now);
+    if (!parts) return null;
+    const { year, month } = parts;
     const first = new Date(Date.UTC(year, month - 1, 1));
     const last = new Date(Date.UTC(year, month, 0));
     return {
@@ -241,9 +310,12 @@ function beijingMonthWindow(now = new Date()) {
     };
 }
 
-/** 本周一~周日（北京日历，周一为一周起点），返回 { startDate, endDate } */
-function beijingWeekWindow(now = new Date()) {
-    const { year, month, day } = beijingCalendarParts(now);
+/** 本周一~周日（北京日历，周一为一周起点），返回 { startDate, endDate }；不传参数取本周 */
+function beijingWeekWindow(now) {
+    if (omitted(arguments)) now = new Date();
+    const parts = toBeijingCalendarParts(now);
+    if (!parts) return null;
+    const { year, month, day } = parts;
     const anchor = new Date(Date.UTC(year, month - 1, day, 12));
     const dow = anchor.getUTCDay() || 7;              // 周一=1 … 周日=7
     const monday = new Date(Date.UTC(year, month - 1, day - dow + 1));
