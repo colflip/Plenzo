@@ -119,3 +119,6 @@ workers/**/.wrangler/
 workers/**/node_modules/
 workers/**/worker-configuration.d.ts
 workers/**/.dev.vars
+
+# SDD agent scratch (local only)
+.superpowers/
