@@ -162,7 +162,11 @@
     /** 剥离线上标记（前缀 / 括号 / slug 前后缀），保留基础类型名 */
     function stripOnline(rawType) {
         return String(rawType == null ? '' : rawType)
+            // 中文与 ASCII 两种括号形态都要剥：isOnline 认得 '(online)'，
+            // 而这里原来只认 '（线上）' —— 两者不对称会让 '(online)' 永远留在
+            // 基础类型名里（分类仍对，但展示名会带上这个尾巴）。
             .replace(/[（(]线上[)）]/g, '')
+            .replace(/[（(]online[)）]/gi, '')
             .replace(/^线上/, '')
             .replace(/[_\-\s]?online$/i, '')
             .replace(/^online[_\-\s]?/i, '')

@@ -34,7 +34,12 @@ export function toISODate(dateLike) {
         day: '2-digit'
     }).formatToParts(date);
     const pick = (t) => parts.find((p) => p.type === t).value;
-    return `${String(pick('year')).padStart(4, '0')}-${pick('month')}-${pick('day')}`;
+    const year = String(pick('year'));
+    // 年份必须正好 4 位：<1000 补零，>9999 无法表示（padStart 不能把 5 位压回 4 位，
+    // 而下游按前 10 位切片分组 —— '10000-01-01' 会被切出 '10000-01-0'）。
+    // 超出 4 位年份属「无法表示」，与无效输入一样返回 null，不产出半截键。
+    if (year.length > 4) return null;
+    return `${year.padStart(4, '0')}-${pick('month')}-${pick('day')}`;
 }
 
 /** 任意日期形态 → YYYY-MM-DD 键（无效输入返回 null），周视图分组用它对齐 */
