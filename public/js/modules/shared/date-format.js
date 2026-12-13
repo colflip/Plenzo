@@ -23,13 +23,18 @@ export function toISODate(dateLike) {
 
     if (Number.isNaN(date.getTime())) return null;
 
-    // Standardize to Beijing Time (Asia/Shanghai) to avoid UTC offset issues
-    return new Intl.DateTimeFormat('en-CA', {
+    // Standardize to Beijing Time (Asia/Shanghai) to avoid UTC offset issues.
+    // 用 formatToParts 自己拼而不是直接 format：en-CA 的 year:'numeric' 对 100–999 年
+    // **不补零**（'100' → '100-01-01'），会破坏「YYYY-MM-DD 定长键」这个下游依赖的前提
+    // （周视图按前 10 位分组、字符串比较排序）。月份/日早已是 2-digit，年份这里补到 4 位。
+    const parts = new Intl.DateTimeFormat('en-CA', {
         timeZone: 'Asia/Shanghai',
         year: 'numeric',
         month: '2-digit',
         day: '2-digit'
-    }).format(date);
+    }).formatToParts(date);
+    const pick = (t) => parts.find((p) => p.type === t).value;
+    return `${String(pick('year')).padStart(4, '0')}-${pick('month')}-${pick('day')}`;
 }
 
 /** 任意日期形态 → YYYY-MM-DD 键（无效输入返回 null），周视图分组用它对齐 */
