@@ -120,8 +120,8 @@ document.addEventListener('DOMContentLoaded', () => {
     setupDataSyncSubscriptions();
 
     // Init AI Models Manager
-    if (typeof initAIModelsManager === 'function') {
-        initAIModelsManager();
+    if (typeof window.initAIModelsManager === 'function') {
+        window.initAIModelsManager();
     }
 
     // 统一全局遮罩层点击关闭逻辑

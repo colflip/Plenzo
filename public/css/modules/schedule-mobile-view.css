@@ -276,3 +276,24 @@
     font-size: var(--fs-300, 14px);
     padding: 4px 0;
 }
+
+.schedule-view-mode {
+    display: inline-flex;
+    border: 1px solid var(--border-muted, #E5E7EB);
+    border-radius: 6px;
+    overflow: hidden;
+}
+
+.schedule-view-mode-btn {
+    padding: 6px 12px;
+    border: 0;
+    background: var(--bg-surface, #fff);
+    color: var(--text-muted, #64748B);
+    font-size: var(--fs-300, 14px);
+    cursor: pointer;
+}
+
+.schedule-view-mode-btn.active {
+    background: var(--brand-primary, #2ECC71);
+    color: #fff;
+}

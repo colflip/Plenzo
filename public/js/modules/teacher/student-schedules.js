@@ -12,6 +12,8 @@ import {
     captureWeeklyViewRow,
     captureWeekMobileViewToClipboard
 } from '../../components/schedule-view-capture.js';
+import { clearMobileScheduleView, renderMobileScheduleView } from '../shared/mobile-schedule-view.js';
+import { bindViewModeToggle, getScheduleViewMode, onViewModeChange } from '../shared/schedule-view-mode.js';
 import {
     appendScheduleWatermark,
     buildCardTeacherArea,
@@ -64,6 +66,10 @@ export async function initStudentSchedulesSection() {
 
     syncShowPlanButton();
     bindNavigation();
+    bindViewModeToggle('student-schedules');
+    onViewModeChange(() => renderSchedulesGrid(
+        getWeekDates(currentWeekStart), cachedSchedules, cachedStudents
+    ));
 
     // 导出学生数据按钮的点击事件已由 action-delegate.js 通过 data-action="export-teacher-students" 统一委托处理
 
@@ -110,8 +116,16 @@ function exportWeekView() {
             if (view === 'mobile') {
                 await exportMobileWeekView();
             } else {
-                const target = row || rows[0];
-                if (target) captureWeeklyViewRow(target, HOMEROOM_CAPTURE);
+                const container = document.querySelector('#student-schedules .schedule-unified-card');
+                clearMobileScheduleView(container);
+                try {
+                    const target = row || rows[0];
+                    if (target) await captureWeeklyViewRow(target, HOMEROOM_CAPTURE);
+                } finally {
+                    renderSchedulesGrid(
+                        getWeekDates(currentWeekStart), cachedSchedules, cachedStudents
+                    );
+                }
             }
         }
     });
@@ -228,6 +242,18 @@ async function loadSchedules(baseDate, showLoading = true) {
 }
 
 function renderSchedulesGrid(weekDates, schedules, students = []) {
+    const tableContainer = document.querySelector('#student-schedules .schedule-unified-card');
+    if (getScheduleViewMode() === 'mobile' && tableContainer) {
+        renderMobileScheduleView(tableContainer, weekDates, schedules || [], {
+            scopeId: 'student-schedules',
+            personName: s => s.student_name || '未分配学生',
+            editableStatus: false,
+            formatTimeRange,
+            emptyText: '暂无排课'
+        });
+        return;
+    }
+    if (tableContainer) clearMobileScheduleView(tableContainer);
     if (!document.getElementById('teacher-ss-fixing-style')) {
         const style = document.createElement('style');
         style.id = 'teacher-ss-fixing-style';

@@ -12,7 +12,8 @@ import {
     buildTeacherTypeStack,
     buildStudentTypeStack,
     computeSummarySlotTarget,
-    renderTeacherTypeStackedChart
+    renderTeacherTypeStackedChart,
+    renderStudentParticipationChart
 } from './stats-logic.js';
 import { showAdminReward } from './admin-reward.js';
 

@@ -209,6 +209,5 @@ module.exports = {
     todayStr,
     mondayOfThisWeek,
     fridayOfThisWeek,
-    sundayOfThisWeek,
-    DEFAULT_PERIODS
+    sundayOfThisWeek
 };

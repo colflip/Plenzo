@@ -689,6 +689,5 @@ module.exports = {
     isRecordCourseType,
     formatTeacherDisplay,
     collapsePairsToSessions,
-    toMergedDisplayRow,
-    translateCourseType
+    toMergedDisplayRow
 };

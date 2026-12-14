@@ -31,7 +31,9 @@ const { escapeHtml, safeSetHTML } = window.SecurityUtils;
 
 // 导入时间槽工具函数
 import { getTimeSlotFromStartTime } from './time-slots.js';
-import { captureWeekTableToClipboard, captureWeekMobileViewToClipboard } from '../../components/schedule-view-capture.js';
+import { captureWeekTableToClipboard, captureMobileScheduleView } from '../../components/schedule-view-capture.js';
+import { clearMobileScheduleView, renderMobileScheduleView } from '../shared/mobile-schedule-view.js';
+import { bindViewModeToggle, getScheduleViewMode, onViewModeChange } from '../shared/schedule-view-mode.js';
 
 let currentWeekStart = null;
 let cachedSchedules = [];
@@ -53,6 +55,8 @@ export async function initSchedulesSection() {
     bindNavigation();
     syncShowPlanButton();
     bindWeekViewExportButton();
+    bindViewModeToggle('schedules');
+    onViewModeChange(() => renderSchedules(getWeekDates(currentWeekStart), cachedSchedules));
     await loadSchedules(currentWeekStart);
 }
 
@@ -63,41 +67,12 @@ function bindWeekViewExportButton() {
     });
 }
 
-// 导出本周视图：先弹「视图选择」窗口（默认移动端），选完再截图到剪贴板。
-// 移动端长图是临时渲染、截完即弃，页面版式本身不变。
 function exportWeekView() {
-    window.ScheduleExportDialog.openViewChoice({
-        label: '本周课表',
-        onChoose: async (view) => {
-            if (view === 'mobile') {
-                await exportMobileWeekView();
-            } else {
-                captureWeekTableToClipboard({ label: '本周课表' });
-            }
-        }
-    });
-}
-
-// 把本周数据渲染成移动端日卡片长图（离屏渲染，页面版式不受影响）
-async function exportMobileWeekView() {
-    const weekDates = getWeekDates(currentWeekStart || startOfWeek(new Date()));
-    await captureWeekMobileViewToClipboard({
-        weekDates,
-        schedules: cachedSchedules || [],
-        scopeId: 'schedules',
-        label: '本周课表',
-        options: {
-            personName: s => s.student_name || '未分配学生',
-            editableStatus: true,
-            formatTimeRange,
-            onStatusChange: (schedule, newStatus) => updateScheduleStatus(schedule.id, newStatus, schedule.teacher_uid),
-            onStatusChanged: (err, message) => {
-                const fb = document.getElementById('scheduleFeedback');
-                if (fb) showInlineFeedback(fb, message, err ? 'error' : 'success');
-            },
-            emptyText: '暂无排课'
-        }
-    });
+    if (getScheduleViewMode() === 'mobile') {
+        captureMobileScheduleView({ scopeId: 'schedules', label: '本周课表' });
+    } else {
+        captureWeekTableToClipboard({ label: '本周课表' });
+    }
 }
 
 window.toggleTeacherShowPlan = async function () {
@@ -229,8 +204,25 @@ export async function loadSchedules(baseDate, showLoading = true) {
 }
 
 function renderSchedules(weekDates, schedules) {
+    const tableContainer = document.querySelector('#schedules .schedule-unified-card');
+    if (getScheduleViewMode() === 'mobile' && tableContainer) {
+        renderMobileScheduleView(tableContainer, weekDates, schedules || [], {
+            scopeId: 'schedules',
+            personName: s => s.student_name || '未分配学生',
+            editableStatus: true,
+            formatTimeRange,
+            onStatusChange: (schedule, newStatus) => updateScheduleStatus(schedule.id, newStatus, schedule.teacher_uid),
+            onStatusChanged: (err, message) => {
+                const fb = document.getElementById('scheduleFeedback');
+                if (fb) showInlineFeedback(fb, message, err ? 'error' : 'success');
+            },
+            emptyText: '暂无排课'
+        });
+        return;
+    }
+    if (tableContainer) clearMobileScheduleView(tableContainer);
     renderHeader(weekDates);
-    renderBody(weekDates, schedules); // 修复此处，应传递原始 schedules 数组给矩阵渲染函数
+    renderBody(weekDates, schedules);
 }
 
 function renderHeader(weekDates) {
