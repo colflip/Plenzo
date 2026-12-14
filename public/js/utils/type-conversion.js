@@ -169,7 +169,10 @@
             .replace(/[（(]online[)）]/gi, '')
             .replace(/^线上/, '')
             .replace(/[_\-\s]?online$/i, '')
-            .replace(/^online[_\-\s]?/i, '')
+            // 前缀同样要容一个分隔符：'_onlineabc' / '-onlineabc' 是 isOnline 认的
+            // 线上形态，但旧正则只剥不带分隔符的 'online…'，于是前缀标记永远留在
+            // 基础名里（与尾缀处理不对称）。这里剥掉可选分隔符 + 'online' + 可选分隔符。
+            .replace(/^[_\-\s]?online[_\-\s]?/i, '')
             .trim();
     }
 
