@@ -415,22 +415,42 @@ async function bootstrapDatabase() {
 }
 
 // 运行数据库迁移（幂等，失败不阻断启动）。
-// 注意：原先仅在非 Vercel 的 listen 回调中执行，导致 Vercel Serverless 环境下
-// 迁移表（holidays / feedbacks / fee_audit_logs / ai_config 等）从未被创建。
-// 改为在模块加载时触发（测试环境跳过），使所有部署形态都能拿到最新表结构。
 //
-// SKIP_STARTUP_MIGRATIONS=1 时跳过：本地开发机的 .env 常把 DATABASE_URL 指向生产库，
-// 「起个服务看看」就等于对生产库跑 DDL（AGENTS.md 记着这条坑）。
-// 需要迁移时去掉这个开关重启即可 —— 运行时迁移的唯一入口就是这里的 bootstrapDatabase()
-// （scripts/migrate.js 是补旧表列的历史脚本，不含运行时迁移）。
+// 为什么迁移必须在启动路径上：Vercel Serverless 没有独立的「部署后跑一次」步骤，
+// 迁移表（holidays / feedbacks / fee_audit_logs / ai_config 等）曾因此从未被创建
+// （把迁移移出 listen 回调的老写法留下的坑）。
+//
+// 但本机 .env 的 DATABASE_URL 直指**生产** Neon，「起个服务看看」就等于对生产库跑 DDL。
+// 所以现在的分工是「部署形态自动迁移 / 本地默认不迁移」：
+//  - 部署形态（VERCEL / RENDER 等）：默认迁移，serverless 才有表；
+//  - 本地开发：默认**不**迁移，要迁请显式跑 `npm run migrate`（带生产确认闸门）；
+//  - SKIP_STARTUP_MIGRATIONS=1：任何形态都跳过，用于应急，优先级最高。
+//
+// 判据用「是不是部署形态」，不用「有没有设开关」——后者的默认是危险的：
+// 忘了设开关就等于对生产库跑 DDL。
+//
+// 部署形态的识别用 NODE_ENV=production，**不能**只看 VERCEL/RENDER 注入变量：
+// 实测线上（2026-11-16）走 API 部署时 process.env.VERCEL **为空**（见
+// version-service.js 的同一结论）。用平台变量判会把这种部署误判为本地 → 跳过迁移 →
+// 生产缺表。DEPLOY_PLATFORM 是显式覆盖，平台变量作为补充。
 const skipStartupMigrations = /^(1|true|yes|on)$/i.test(String(process.env.SKIP_STARTUP_MIGRATIONS || ''));
+const deployPlatform = String(process.env.DEPLOY_PLATFORM || '').trim().toLowerCase();
+const isDeployedRuntime = process.env.NODE_ENV === 'production'
+    || Boolean(deployPlatform || process.env.VERCEL || process.env.RENDER || process.env.CLOUDZYRO);
+const shouldMigrateAtStartup = isDeployedRuntime && !skipStartupMigrations;
 const dbBootstrapPromise = (process.env.NODE_ENV !== 'test')
     ? (skipStartupMigrations
         ? (logger.warn('[startup] SKIP_STARTUP_MIGRATIONS 已设置：本次启动不执行数据库迁移'), Promise.resolve(false))
-        : bootstrapDatabase().catch(err => {
-            logger.error('❌ 数据库启动门控异常:', db.describeError(err));
-            return false;
-        }))
+        : (shouldMigrateAtStartup
+            ? bootstrapDatabase().catch(err => {
+                logger.error('❌ 数据库启动门控异常:', db.describeError(err));
+                return false;
+            })
+            : (logger.warn(
+                '[startup] 本地形态：本次启动**不**执行数据库迁移' +
+                '（本机 .env 常指向生产库，起服务就等于对生产库跑 DDL）。' +
+                '需要迁移请显式执行：npm run migrate'
+            ), Promise.resolve(false))))
     : Promise.resolve(false);
 
 // 启动服务器逻辑：除非在 Vercel Serverless 环境，否则一律启动监听。

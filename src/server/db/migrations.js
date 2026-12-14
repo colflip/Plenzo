@@ -684,3 +684,49 @@ async function migrateLegacySchema() {
 }
 
 module.exports = runDatabaseMigrations;
+
+// ── CLI 入口（`npm run migrate`）─────────────────────────────────────────────
+//
+// 放在本文件里而不是 scripts/ 下，是因为 scripts/ 不入库（仓库只收部署必需文件），
+// 而 `npm run migrate` 必须在干净检出后也能用。只有「直接运行」才进这段：
+// 被 app.js require 时 require.main !== module，立即跳过。
+//
+// 为什么要独立入口：app.js 现在【本地形态默认不迁移】（本机 .env 常指向生产库，
+// 起服务 = 对生产库跑 DDL），要迁移就得显式跑本命令；部署形态仍在启动时自动迁移。
+if (require.main === module) {
+    require('dotenv').config();
+    (async () => {
+        if (!process.env.DATABASE_URL) {
+            console.error('迁移失败：未配置 DATABASE_URL');
+            process.exit(1);
+        }
+        let host = null;
+        try { host = new URL(process.env.DATABASE_URL).hostname; } catch (_) { /* 无法解析时按非本地处理 */ }
+        const isLocal = !host || /^(localhost|127\.0\.0\.1|::1|0\.0\.0\.0)$/.test(host);
+        const forced = process.argv.includes('--yes') || process.argv.includes('--force');
+        console.log(`[migrate] 目标数据库: ${host || '(无法解析 DATABASE_URL)'}`);
+        if (!isLocal && !forced) {
+            if (!process.stdin.isTTY) {
+                console.error('[migrate] 拒绝在非交互环境对非本地库执行迁移；确认无误请加 --yes');
+                process.exit(1);
+            }
+            const readline = require('readline');
+            const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+            const answer = await new Promise((resolve) =>
+                rl.question(`[migrate] 这将修改 ${host}（可能是生产库）。输入 yes 继续: `, resolve));
+            rl.close();
+            if (answer.trim().toLowerCase() !== 'yes') {
+                console.error('[migrate] 已取消');
+                process.exit(1);
+            }
+        }
+        try {
+            await runDatabaseMigrations();
+            console.log('[migrate] 完成');
+            process.exit(0);
+        } catch (err) {
+            console.error('[migrate] 失败:', db.describeError(err));
+            process.exit(1);
+        }
+    })();
+}

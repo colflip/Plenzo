@@ -32,7 +32,8 @@
     "test:workers": "npm --prefix workers/plenzo-router test",
     "test:all": "npm test && npm run test:workers",
     "test:watch": "NODE_OPTIONS=--experimental-vm-modules jest --watch",
-    "test:coverage": "NODE_OPTIONS=--experimental-vm-modules jest --coverage"
+    "test:coverage": "NODE_OPTIONS=--experimental-vm-modules jest --coverage",
+    "migrate": "node src/server/db/migrations.js"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.0.2",
