@@ -127,8 +127,12 @@ window.ExportDialog = (function () {
      * @param {string} typeKey - 类型英文标识 (如 review, review_online, visit, visit_online)
      * @returns {string} 标准化后的类型英文标识
      */
-    // 复用 ExportManager 中的统一实现（export-manager.js 先于此文件加载）
-    const normalizeTypeKey = window.ExportManager?.normalizeTypeKey || ((typeKey) => String(typeKey || '').toLowerCase().trim());
+    // 直接依赖唯一实现 window.TypeConversion（type-conversion.js 先于本文件加载）。
+    // 原来经 ExportManager.normalizeTypeKey 转一手，会让本文件被迫依赖整个
+    // export-manager.js（约 40KB），而它只是给 student 端提供一个类型键归一。
+    const normalizeTypeKey = (window.TypeConversion && window.TypeConversion.normalizeTypeKey)
+        ? (k) => window.TypeConversion.normalizeTypeKey(k) || String(k || '').toLowerCase().trim()
+        : ((typeKey) => String(typeKey || '').toLowerCase().trim());
 
     /**
      * 标准化类型中文描述

@@ -226,15 +226,19 @@ function transformExportData(originalData, studentId, studentName = '全部学�
     const currentUser = window.currentUser || {};
     const userType = passedUserType || currentUser.userType || 'admin';
 
-    // 核心助手：格式化本地日期 (解决时区偏置)
+    // 核心助手：把一个时刻折算成**北京日历日** YYYY-MM-DD。
+    // 不能用本地时区分量（getFullYear/getMonth/getDate）：new Date('2026-01-05')
+    // 是 UTC 午夜，在 UTC-5 上 getDate() 返回 4，整张排课明细在美洲时区错一天，
+    // 而服务端 Excel 已按北京日历日 —— 两端会产出不同的表。
+    // 口径与服务端 shared-utils 的 toBeijingDateKey、schedule-helpers.formatDate 一致。
     const formatLocaleDate = (val) => {
         if (!val) return '';
-        const d = new Date(val);
+        if (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}/.test(val)) return val.slice(0, 10);
+        const d = val instanceof Date ? val : new Date(val);
         if (isNaN(d.getTime())) return String(val);
-        const year = d.getFullYear();
-        const month = String(d.getMonth() + 1).padStart(2, '0');
-        const day = String(d.getDate()).padStart(2, '0');
-        return `${year}-${month}-${day}`;
+        return new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit'
+        }).format(d);
     };
 
     // 获取类型名称的辅助函数
