@@ -4,6 +4,17 @@
  */
 
 import { renderErrorState } from '../shared/error-ui.js';
+// 总览页的统计图与奖励弹窗之前是裸调这些名字（typeof === 'function' 守卫），
+// 但它们从没在 ESM 里 import 过 —— 在模块里裸名恒为 undefined，于是这些分支
+// 从未执行（总览的类型统计图/奖励点击一直静默失效）。这里显式 import 唯一实现。
+import {
+    renderScheduleTypeChart,
+    buildTeacherTypeStack,
+    buildStudentTypeStack,
+    computeSummarySlotTarget,
+    renderTeacherTypeStackedChart
+} from './stats-logic.js';
+import { showAdminReward } from './admin-reward.js';
 
 // 加载总览统计数据
 export async function loadOverviewStats() {
