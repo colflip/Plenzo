@@ -238,8 +238,9 @@ export function createModalOverlay() {
         overlay.addEventListener('click', () => {
             // 关闭所有已打开的模态框
             closeScheduleTypeFormModal();
-            // 也可以调用其他关闭函数...
-            if (typeof closeUserFormModal === 'function') closeUserFormModal();
+            // 同时收起可能打开的用户表单。必须走 window：本文件是 ESM，未 import 的
+            // 裸名在 typeof 下恒为 'undefined'，旧写法这个分支从未真正执行过。
+            if (typeof window.closeUserFormModal === 'function') window.closeUserFormModal();
         });
     }
     return overlay;
