@@ -3,20 +3,11 @@
  * @description DOM 断言与文本设置、ISO 日期与展示格式（时区固定 Asia/Shanghai）。
  */
 import { getWeekStart } from '../shared/schedule-helpers.js';
+import { assertElement, showInlineFeedback } from '../shared/dashboard-utils.js';
+export { assertElement, showInlineFeedback };
 
 const TIME_ZONE = 'Asia/Shanghai';
 
-export function assertElement(selectorOrElement) {
-    if (typeof selectorOrElement === 'string') {
-        const el = document.querySelector(selectorOrElement);
-        if (!el) throw new Error(`Element not found: ${selectorOrElement}`);
-        return el;
-    }
-    if (!(selectorOrElement instanceof Element)) {
-        throw new Error('Expected a DOM element');
-    }
-    return selectorOrElement;
-}
 
 export function setText(el, value) {
     const element = assertElement(el);
@@ -121,15 +112,6 @@ export function clearChildren(el) {
     const element = assertElement(el);
     while (element.firstChild) {
         element.removeChild(element.firstChild);
-    }
-}
-
-export function showInlineFeedback(el, message, status) {
-    const element = assertElement(el);
-    element.textContent = message || '';
-    element.classList.remove('success', 'error', 'info');
-    if (status) {
-        element.classList.add(status);
     }
 }
 
