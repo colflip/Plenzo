@@ -422,7 +422,8 @@ async function bootstrapDatabase() {
 //
 // 但本机 .env 的 DATABASE_URL 直指**生产** Neon，「起个服务看看」就等于对生产库跑 DDL。
 // 所以现在的分工是「部署形态自动迁移 / 本地默认不迁移」：
-//  - 部署形态（VERCEL / RENDER 等）：默认迁移，serverless 才有表；
+//  - 部署形态（NODE_ENV=production，或 DEPLOY_PLATFORM / VERCEL / RENDER / CLOUDZYRO）：
+//    默认迁移，serverless 才有表；
 //  - 本地开发：默认**不**迁移，要迁请显式跑 `npm run migrate`（带生产确认闸门）；
 //  - SKIP_STARTUP_MIGRATIONS=1：任何形态都跳过，用于应急，优先级最高。
 //
